@@ -199,9 +199,24 @@ fn key_name(key: &Key) -> String {
 pub fn key_label(part: &str) -> String {
     match part.to_ascii_lowercase().as_str() {
         "ctrl" | "control" => return "Ctrl".into(),
-        "alt" => return "Alt".into(),
+        // Display only: canonical strings keep "Alt" and "Super".
+        "alt" => {
+            return if cfg!(target_os = "macos") {
+                "Option".into()
+            } else {
+                "Alt".into()
+            };
+        }
+        "option" => return "Option".into(),
         "shift" => return "Shift".into(),
-        "super" | "win" | "meta" => return "Win".into(),
+        "super" | "win" | "meta" => {
+            return if cfg!(target_os = "macos") {
+                "Cmd".into()
+            } else {
+                "Win".into()
+            };
+        }
+        "cmd" | "command" => return "Cmd".into(),
         _ => {}
     }
     let code = if part.eq_ignore_ascii_case("numpadenter") {
@@ -337,8 +352,15 @@ impl Recording {
             (before.win, mods.win, "Win"),
         ] {
             if now && !was {
-                if !self.chord.contains(&ChordKey::Modifier(name)) {
-                    self.chord.push(ChordKey::Modifier(name));
+                // `name` stays canonical for the `had` check below; the
+                // chord carries the platform's name for the key.
+                let shown = match name {
+                    "Alt" if cfg!(target_os = "macos") => "Option",
+                    "Win" if cfg!(target_os = "macos") => "Cmd",
+                    name => name,
+                };
+                if !self.chord.contains(&ChordKey::Modifier(shown)) {
+                    self.chord.push(ChordKey::Modifier(shown));
                 }
                 // A modifier the main key went down without: pressed too late.
                 if let Some((_, _, held)) = &self.pending {

@@ -10,6 +10,13 @@ mod disk;
 pub mod disk_details;
 mod gpu;
 mod kernel_sensors;
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub mod smc_macos;
 mod memory;
 mod net;
 mod npu;
@@ -28,12 +35,12 @@ mod vendor_gpu;
 use std::collections::HashSet;
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use crate::gpu_process::GpuAdapters;
 use serde::{Deserialize, Serialize};
 
 pub use battery::{BatteryInfo, BatteryStats};
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use cpu::cpu_info;
 pub use cpu::{CpuInfo, CpuThread};
 pub use disk::{DiskInfo, DiskStats};
@@ -268,5 +275,135 @@ impl HardwareTracker {
 impl Default for HardwareTracker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// macOS counterpart of the Windows tracker above: same `Hardware` model,
+/// filled only with what user-space APIs and built-in tools report.
+/// CPU package temperature, fans, and CPU/GPU power come from SMC and
+/// IOReport (`sensors::Sensors`); clocks, disk/NIC throughput, and GPU
+/// utilization stay at their unknown defaults in v1 (see each collector
+/// module).
+#[cfg(target_os = "macos")]
+#[doc(hidden)]
+pub struct HardwareTracker {
+    cpu: Arc<CpuInfo>,
+    sensors: sensors::Sensors,
+    memory: Arc<MemoryInfo>,
+    disks: disk::DiskTracker,
+    nics: net::NicTracker,
+    gpus: gpu::GpuTracker,
+    batteries: battery::BatteryTracker,
+}
+
+#[cfg(target_os = "macos")]
+impl HardwareTracker {
+    pub fn new() -> Self {
+        Self {
+            cpu: Arc::new(cpu::cpu_info()),
+            sensors: sensors::Sensors::new(),
+            memory: Arc::new(memory::memory_info()),
+            disks: disk::DiskTracker::new(),
+            nics: net::NicTracker::new(),
+            gpus: gpu::GpuTracker::new(),
+            batteries: battery::BatteryTracker::new(),
+        }
+    }
+
+    pub fn sample(&mut self) -> Hardware {
+        let (cpu_sensors, power) = self.sensors.sample();
+        Hardware {
+            cpu: self.cpu.clone(),
+            power,
+            cpu_sensors,
+            memory: self.memory.clone(),
+            disks: self.disks.sample(),
+            nics: self.nics.sample(),
+            gpus: self.gpus.sample(),
+            batteries: self.batteries.sample(),
+            ..Default::default()
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Default for HardwareTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The macOS hardware source the collector can adopt in place of its stub:
+/// sampling delegates here, GPU refresh re-runs the profiler enumeration,
+/// and no adapter LUIDs exist to report (GPU data is name/memory only).
+#[cfg(target_os = "macos")]
+impl crate::collector::HardwareSource for HardwareTracker {
+    fn sample(&mut self, _busy_gpus: &[u64]) -> Hardware {
+        HardwareTracker::sample(self)
+    }
+
+    fn gpu_node_engine(&self, _luid: u64, _node: u32) -> Option<usize> {
+        None
+    }
+
+    fn refresh_gpus(&mut self, _unknown: &std::collections::HashSet<u64>) {
+        self.gpus.refresh();
+    }
+
+    fn gpu_adapters(&self) -> GpuAdapters {
+        GpuAdapters::default()
+    }
+}
+
+/// Linux counterpart of the macOS tracker above: same `Hardware`
+/// model, filled only with what `/proc` and `/sys` report (see
+/// `linux.rs`). CPU package temperature, fans, and CPU power have no
+/// `/sys` source here and stay unknown.
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub struct HardwareTracker {
+    inner: linux::LinuxHardwareTracker,
+}
+
+#[cfg(target_os = "linux")]
+impl HardwareTracker {
+    pub fn new() -> Self {
+        Self {
+            inner: linux::LinuxHardwareTracker::new(),
+        }
+    }
+
+    pub fn sample(&mut self) -> Hardware {
+        self.inner.sample()
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Default for HardwareTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The Linux hardware source the collector adopts: sampling delegates
+/// here, and no adapter LUIDs exist to report (GPU data is
+/// name/util/memory only), mirroring the macOS source above.
+#[cfg(target_os = "linux")]
+impl crate::collector::HardwareSource for HardwareTracker {
+    fn sample(&mut self, _busy_gpus: &[u64]) -> Hardware {
+        HardwareTracker::sample(self)
+    }
+
+    fn gpu_node_engine(&self, _luid: u64, _node: u32) -> Option<usize> {
+        None
+    }
+
+    fn refresh_gpus(&mut self, _unknown: &std::collections::HashSet<u64>) {
+        // ponytail: `/sys/class/drm` is re-read every sample, so a
+        // hot-plugged adapter appears without an explicit refresh.
+    }
+
+    fn gpu_adapters(&self) -> GpuAdapters {
+        GpuAdapters::default()
     }
 }

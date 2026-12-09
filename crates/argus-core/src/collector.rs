@@ -32,6 +32,15 @@ use crate::sessions::SessionTracker;
 use crate::system::SystemTracker;
 use crate::system::{CompressionStore, CycleUsage, SystemStats};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub mod macos_gpu;
+#[cfg(target_os = "macos")]
+pub use macos::{ENRICH_FN, EnrichFn, mach_ticks_to_ns, set_enrich_fn};
+
 /// Source of host-wide system metrics, sessions, and memory compression counters.
 pub trait SystemSource {
     fn sample(&mut self) -> SystemStats;
@@ -187,6 +196,26 @@ impl HardwareSource for HardwareTracker {
 pub type Collector =
     CollectorWith<WinSystemSource, ProcessTracker, GpuProcessTracker, HardwareTracker>;
 
+/// macOS collector: Mach/sysctl system source, libproc process source, and
+/// stub GPU/hardware sources that report nothing instead of fake readings.
+#[cfg(target_os = "macos")]
+pub type Collector = CollectorWith<
+    macos::MacSystemSource,
+    macos::MacProcessSource,
+    macos::MacGpuSource,
+    macos::MacHardwareSource,
+>;
+
+/// Linux collector: `/proc` system and process sources, a stub GPU
+/// source, and the `/proc`+`/sys` hardware tracker.
+#[cfg(target_os = "linux")]
+pub type Collector = CollectorWith<
+    linux::LinuxSystemSource,
+    linux::LinuxProcessSource,
+    linux::LinuxGpuSource,
+    linux::LinuxHardwareSource,
+>;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Snapshot {
@@ -267,6 +296,46 @@ impl Collector {
             self.network = NetworkTracker::start(session_name);
         }
         self.network.is_some()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Collector {
+    /// Creates a collector and takes a priming process sample, so the first
+    /// real snapshot already has rates, as on Windows. The metadata store is
+    /// accepted for signature parity; the macOS sources do not resolve file
+    /// metadata yet, so descriptions, companies, versions, and icons stay
+    /// absent.
+    pub fn new(_meta: Arc<crate::meta::MetaStore>) -> Self {
+        let system = macos::MacSystemSource::new();
+        let mut processes = macos::MacProcessSource::new();
+        processes.sample(system.logical_cpus(), system.precise_idle_fraction());
+        Self::with_sources(
+            system,
+            processes,
+            macos::MacHardwareSource::new(),
+            Some(macos::MacGpuSource::new()),
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Collector {
+    /// Creates a collector and takes a priming process sample, so the first
+    /// real snapshot already has rates, as on macOS. The metadata store is
+    /// accepted for signature parity; the Linux sources do not resolve
+    /// file metadata yet, so descriptions, companies, versions, and icons
+    /// stay absent.
+    pub fn new(_meta: Arc<crate::meta::MetaStore>) -> Self {
+        let system = linux::LinuxSystemSource::new();
+        let mut processes = linux::LinuxProcessSource::new();
+        processes.sample(system.logical_cpus(), system.precise_idle_fraction());
+        Self::with_sources(
+            system,
+            processes,
+            linux::LinuxHardwareSource::new(),
+            Some(linux::LinuxGpuSource::new()),
+        )
     }
 }
 

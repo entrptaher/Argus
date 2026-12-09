@@ -1690,7 +1690,9 @@ impl Desktop {
                     )),
             );
         // Without the privileged service the network column has no records.
-        let notice = (net_shown && net_missing).then(|| {
+        // On macOS there is no per-process network source at all, and the
+        // install action only names the Windows service, so hide it there.
+        let notice = (net_shown && net_missing && !cfg!(target_os = "macos")).then(|| {
             div()
                 .flex()
                 .flex_wrap()

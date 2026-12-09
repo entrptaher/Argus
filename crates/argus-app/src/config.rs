@@ -107,10 +107,13 @@ mod tests {
         assert!(super::valid_identifier(&one));
         assert_ne!(one, super::identifier());
         // scripts/dev-data.mjs derives the same name to find a development profile.
-        assert_eq!(
-            one,
-            format!("{}.devbuild.2d4d646ed1c5", super::identifier())
-        );
+        // The digest covers the lowercased path, which only Windows applies.
+        if cfg!(windows) {
+            assert_eq!(
+                one,
+                format!("{}.devbuild.2d4d646ed1c5", super::identifier())
+            );
+        }
         assert_ne!(
             one,
             super::development_identifier("D:/Projects/Argus-worktree/src-gpui")

@@ -107,6 +107,11 @@ pub(crate) const STARTUP_LOCATIONS: &[&str] = &[
     "commonTask",
     "systemTask",
     "otherTask",
+    "userLaunchAgent",
+    "launchAgent",
+    "launchDaemon",
+    "userAutostart",
+    "systemAutostart",
 ];
 pub(crate) const STARTUP_BLOCKED: &[&str] = &["managed", "unavailable"];
 pub(crate) const CONNECTION_PROTOCOLS: &[&str] = &["tcp", "udp"];

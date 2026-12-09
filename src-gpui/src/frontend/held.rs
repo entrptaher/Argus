@@ -19,7 +19,12 @@ use argus_core::history::{
 };
 use argus_core::rules::RuleStats;
 use argus_core::watch::WatchView;
+#[cfg(windows)]
 use argus_service::ServiceStatus;
+#[cfg(not(windows))]
+use crate::service::ServiceStatus;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 use super::answers::Answer;
 use crate::app_command::AppReply;

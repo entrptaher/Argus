@@ -1,6 +1,8 @@
 //! Shared native controls and short, reduced-motion-aware transitions.
 use super::*;
 use gpui_kit::base::ElementExt;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 /// Shared button faces: plain, accent, danger and ghost.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -257,7 +259,10 @@ fn remember(
 /// The privileged service's state in a few words (also used by the
 /// onboarding); `None` while it is not known.
 pub(in crate::frontend) fn service_state(status: Option<&argus_service::ServiceStatus>) -> String {
+    #[cfg(windows)]
     use argus_service::ServiceState;
+    #[cfg(not(windows))]
+    use crate::service::ServiceState;
     let Some(status) = status else {
         return label("settings.privilege.state.unknown");
     };

@@ -702,6 +702,67 @@ fn meter_power(
     )
 }
 
+/// macOS counterpart of the Windows sensor readers above: SMC die
+/// temperatures and fans plus IOReport power, all unprivileged user-space
+/// reads (see `super::smc_macos`). No per-core mapping is claimed: the SMC
+/// die keys do not name logical processors, so only the average CPU die
+/// temperature is reported, as the package temperature.
+#[cfg(target_os = "macos")]
+pub(crate) struct Sensors {
+    smc: Option<super::smc_macos::Smc>,
+    ioreport: Option<super::smc_macos::IoReportPower>,
+}
+
+#[cfg(target_os = "macos")]
+impl Sensors {
+    pub fn new() -> Self {
+        Self {
+            smc: super::smc_macos::Smc::open(),
+            ioreport: super::smc_macos::IoReportPower::new(),
+        }
+    }
+
+    /// One sample: the sensor snapshot when anything read, and the power
+    /// domains. Unknown stays unknown: no reading fills no field.
+    pub fn sample(&mut self) -> (Option<super::CpuSensors>, CpuPower) {
+        let mut power = CpuPower::default();
+        let mut sensors = super::CpuSensors::default();
+        let mut sys_w = None;
+        let mut any = false;
+        if let Some(smc) = self.smc.as_mut() {
+            let temps = smc.cpu_temperatures();
+            sensors.package_celsius =
+                super::smc_macos::cpu_temperature_average(&temps);
+            any |= sensors.package_celsius.is_some();
+            sensors.board_fans = smc
+                .fans()
+                .into_iter()
+                .enumerate()
+                .map(|(channel, (_, rpm))| super::CpuFanReading {
+                    channel: channel as u8,
+                    rpm,
+                })
+                .collect();
+            any |= !sensors.board_fans.is_empty();
+            sys_w = smc.sys_power_w();
+            power.memory = smc.ram_power_w();
+        }
+        if let Some(ioreport) = self.ioreport.as_mut() {
+            let reading = ioreport.sample_power(sys_w);
+            power.package = reading.package.or(power.package);
+            power.cores = reading.cores.or(power.cores);
+            power.graphics = reading.graphics.or(power.graphics);
+            power.memory = power.memory.or(reading.memory);
+        }
+        if any {
+            sensors.state = super::SensorState::Ready;
+            (Some(sensors), power)
+        } else {
+            (None, power)
+        }
+    }
+}
+
 #[cfg(any(windows, test))]
 fn performance_reference(cpu: &CpuInfo) -> Option<u32> {
     // A performance percentage has a nominal-performance denominator, not
@@ -1059,6 +1120,7 @@ mod tests {
     #[test]
     fn sensor_clocks_fill_smt_siblings_only_for_a_matching_physical_core() {
         use super::super::{CpuCoreSensors, CpuSensors, Hardware, SensorState};
+        use std::sync::Arc;
         let mut cpu = cpu(3);
         cpu.cores = 2;
         cpu.threads[2].core = 1;

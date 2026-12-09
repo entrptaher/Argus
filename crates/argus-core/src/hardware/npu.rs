@@ -335,6 +335,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn driver_description_trims_nul_and_whitespace_with_fallback() {
         assert_eq!(

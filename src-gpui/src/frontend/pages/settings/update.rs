@@ -238,7 +238,11 @@ impl Desktop {
             ),
             [title, current, detail, label("settings.update.check")],
         ));
-        if !self.held.settings.unread {
+        // With updates disabled (the host stub on macOS) the check
+        // schedule, channel, route and proxy have nothing to act on; the
+        // check button above is already hidden in that state, and the
+        // star reminder below is independent of it.
+        if !self.held.settings.unread && state != Some(UpdatePhase::Disabled) {
             self.update_preferences(cards, window, cx);
         }
         let star = self.toggle(

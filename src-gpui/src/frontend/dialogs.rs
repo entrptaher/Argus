@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 mod file_lock;
 mod frame;
 mod outcomes;

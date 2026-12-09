@@ -14,7 +14,7 @@ pub enum RestartManagerError {
 }
 
 /// Folders are checked file by file; cap the walk so a drive root stays responsive.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 const MAX_FILES: usize = 20_000;
 #[cfg(windows)]
 const REGISTER_BATCH: usize = 500;
@@ -267,6 +267,239 @@ mod native {
 }
 
 #[cfg(windows)]
+pub use native::*;
+
+#[cfg(target_os = "macos")]
+mod native {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use super::{LockReport, Locker, MAX_FILES};
+    use crate::actions::ActionError;
+    use crate::handles::ScanEvent;
+    use crate::identity::ProcessBirthMs;
+
+    // ponytail: macOS has no Restart Manager. The fd scan in
+    // `handles::scan` (libproc `proc_pidfdinfo`) is the same on-demand,
+    // host-off-thread shape, so this aggregates its hits per process
+    // instance instead of duplicating the enumeration. Ceiling: only
+    // processes the caller may read (its own, at standard rights) can be
+    // reported; other users' holders need a privileged helper.
+    pub fn find_lockers(paths: &[String]) -> Result<LockReport, ActionError> {
+        let mut files = Vec::new();
+        let mut truncated = false;
+        for p in paths {
+            let path = Path::new(p);
+            if !path.exists() {
+                return Err(ActionError::NotFound);
+            }
+            if path.is_dir() {
+                truncated |= walk(path, &mut files);
+            } else {
+                files.push(path.to_path_buf());
+            }
+            if files.len() >= MAX_FILES {
+                truncated = true;
+                files.truncate(MAX_FILES);
+                break;
+            }
+        }
+
+        // The scan takes absolute canonical paths; a file that vanishes
+        // between the walk and here counts as unchecked, as with the
+        // Restart Manager session split on Windows.
+        let mut expanded = Vec::with_capacity(files.len());
+        let mut unchecked = 0usize;
+        for file in &files {
+            match std::fs::canonicalize(file) {
+                Ok(canonical) => expanded.push(canonical.to_string_lossy().into_owned()),
+                Err(_) => unchecked += 1,
+            }
+        }
+        let files_checked = files.len() - unchecked;
+
+        let mut by_instance: BTreeMap<(u32, ProcessBirthMs), Locker> = BTreeMap::new();
+        if !expanded.is_empty() {
+            crate::handles::scan(&expanded, None, |event| {
+                match event {
+                    ScanEvent::Found(hit) => {
+                        by_instance
+                            .entry((hit.pid, hit.create_time))
+                            .or_insert_with(|| Locker {
+                                pid: hit.pid,
+                                create_time: hit.create_time,
+                                app_name: hit.name,
+                                service: None,
+                                kind: "other".into(),
+                                handle_count: 0,
+                                handle_path: None,
+                            });
+                    }
+                    ScanEvent::Done(summary) => truncated |= summary.truncated,
+                    _ => {}
+                }
+                true
+            })?;
+        }
+
+        Ok(LockReport {
+            lockers: by_instance.into_values().collect(),
+            files_checked,
+            unchecked,
+            truncated,
+            handles: None,
+            restart_error: None,
+        })
+    }
+
+    /// Collects files under `dir` (not following links). Returns true when capped.
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    files.push(entry.path());
+                    if files.len() >= MAX_FILES {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use native::*;
+
+#[cfg(target_os = "linux")]
+mod native {
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    use super::{LockReport, Locker, MAX_FILES};
+    use crate::actions::ActionError;
+    use crate::handles::ScanEvent;
+    use crate::identity::ProcessBirthMs;
+
+    // ponytail: Linux has no Restart Manager. The fd scan in
+    // `handles::scan` (`/proc/<pid>/fd` symlinks) is the same
+    // on-demand, host-off-thread shape, so this aggregates its hits
+    // per process instance instead of duplicating the enumeration.
+    // Ceiling: only processes the caller may read (its own, at
+    // standard rights) can be reported; other users' holders need a
+    // privileged helper.
+    pub fn find_lockers(paths: &[String]) -> Result<LockReport, ActionError> {
+        let mut files = Vec::new();
+        let mut truncated = false;
+        for p in paths {
+            let path = Path::new(p);
+            if !path.exists() {
+                return Err(ActionError::NotFound);
+            }
+            if path.is_dir() {
+                truncated |= walk(path, &mut files);
+            } else {
+                files.push(path.to_path_buf());
+            }
+            if files.len() >= MAX_FILES {
+                truncated = true;
+                files.truncate(MAX_FILES);
+                break;
+            }
+        }
+
+        // The scan takes absolute canonical paths; a file that
+        // vanishes between the walk and here counts as unchecked, as
+        // with the Restart Manager session split on Windows.
+        let mut expanded = Vec::with_capacity(files.len());
+        let mut unchecked = 0usize;
+        for file in &files {
+            match std::fs::canonicalize(file) {
+                Ok(canonical) => expanded.push(canonical.to_string_lossy().into_owned()),
+                Err(_) => unchecked += 1,
+            }
+        }
+        let files_checked = files.len() - unchecked;
+
+        let mut by_instance: BTreeMap<(u32, ProcessBirthMs), Locker> = BTreeMap::new();
+        if !expanded.is_empty() {
+            crate::handles::scan(&expanded, None, |event| {
+                match event {
+                    ScanEvent::Found(hit) => {
+                        by_instance
+                            .entry((hit.pid, hit.create_time))
+                            .or_insert_with(|| Locker {
+                                pid: hit.pid,
+                                create_time: hit.create_time,
+                                app_name: hit.name,
+                                service: None,
+                                kind: "other".into(),
+                                handle_count: 0,
+                                handle_path: None,
+                            });
+                    }
+                    ScanEvent::Done(summary) => truncated |= summary.truncated,
+                    _ => {}
+                }
+                true
+            })?;
+        }
+        // Note: `Locker.handle_count` stays 0 in the base report; the
+        // host merges the privileged handle scan's counts on top, as
+        // on macOS.
+
+        Ok(LockReport {
+            lockers: by_instance.into_values().collect(),
+            files_checked,
+            unchecked,
+            truncated,
+            handles: None,
+            restart_error: None,
+        })
+    }
+
+    /// Collects files under `dir` (not following links). Returns
+    /// true when capped.
+    fn walk(dir: &Path, files: &mut Vec<PathBuf>) -> bool {
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for entry in read.flatten() {
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
+                if kind.is_dir() {
+                    stack.push(entry.path());
+                } else {
+                    files.push(entry.path());
+                    if files.len() >= MAX_FILES {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
 pub use native::*;
 
 #[cfg(test)]

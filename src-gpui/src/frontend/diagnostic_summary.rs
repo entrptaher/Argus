@@ -282,6 +282,8 @@ mod tests {
     use crate::settings::SettingsView;
     use argus_app::commands::AppInfo;
     use argus_app::config::BuildKind;
+    #[cfg(not(windows))]
+    use crate::service as argus_service;
     use argus_service::taskmgr::{TaskmgrDetail, TaskmgrState};
     use serde_json::json;
 

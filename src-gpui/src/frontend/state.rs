@@ -3,6 +3,8 @@
 //! indirections while grouping state cleanly by domain.
 
 use super::*;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(in crate::frontend) struct ProcessChromeMeasurement {

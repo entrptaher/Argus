@@ -367,12 +367,21 @@ name = "argus-core"
 version = "0.8.0"
 dependencies = [
  "arc-swap",
+ "libc",
  "log",
  "miniz_oxide 0.9.1",
  "png",
  "serde",
  "serde_json",
  "windows 0.101.0",
+]
+
+[[package]]
+name = "argus-privileged"
+version = "0.8.0"
+dependencies = [
+ "argus-core",
+ "libc",
 ]
 
 [[package]]

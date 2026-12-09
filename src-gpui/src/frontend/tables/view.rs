@@ -407,20 +407,26 @@ impl Desktop {
                             return;
                         }
                         if let Some(row) = this.process.rows.get(*index).cloned() {
-                            // Ctrl or Shift with the click picks process rows
+                            // The secondary modifier (Cmd on macOS) or
+                            // Shift with the click picks process rows
                             // together (`picks`).
                             let m = window.modifiers();
-                            let pick = (this.nav.page == Page::Processes && !m.alt && !m.platform)
-                                .then(|| {
-                                    if m.shift {
-                                        Some(picks::Pick::Range(row.key.clone(), m.control))
-                                    } else if m.control {
-                                        Some(picks::Pick::Toggle(row.key.clone()))
-                                    } else {
-                                        None
-                                    }
-                                })
-                                .flatten();
+                            let pick = (this.nav.page == Page::Processes
+                                && !m.alt
+                                && !super::super::backend::other_modifier(m))
+                            .then(|| {
+                                if m.shift {
+                                    Some(picks::Pick::Range(
+                                        row.key.clone(),
+                                        super::super::backend::secondary(m),
+                                    ))
+                                } else if super::super::backend::secondary(m) {
+                                    Some(picks::Pick::Toggle(row.key.clone()))
+                                } else {
+                                    None
+                                }
+                            })
+                            .flatten();
                             if row.section.is_some() {
                                 this.act(FrontendAction::Fold(row.key.clone()), window, cx);
                                 this.sync_table_selection(cx);

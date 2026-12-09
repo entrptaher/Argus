@@ -35,11 +35,37 @@ fn lock_directory(dir: &Path) -> io::Result<fs::File> {
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0)
         .open(path)
 }
-#[cfg(not(windows))]
+#[cfg(unix)]
+fn lock_directory(dir: &Path) -> io::Result<fs::File> {
+    // flock counterpart of the Windows exclusive DELETE_ON_CLOSE lease: the
+    // empty lock file stays after exit (the check below accepts it), and
+    // dropping the handle releases the lock.
+    let path = dir.join(".argus-history-maintenance.lock");
+    if let Ok(existing) = fs::symlink_metadata(&path)
+        && (!existing.file_type().is_file() || existing.len() != 0)
+    {
+        return Err(invalid());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "history directory is leased by another instance",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+#[cfg(not(any(windows, unix)))]
 fn lock_directory(_dir: &Path) -> io::Result<fs::File> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "history directory lease is only supported on Windows",
+        "history directory lease is only supported on Windows and Unix",
     ))
 }
 pub(super) fn today() -> i64 {
@@ -202,8 +228,17 @@ pub(super) fn rename_file(source: &Path, destination: &Path, mode: RenameMode) -
     {
         match mode {
             RenameMode::Exclusive => {
-                fs::hard_link(source, destination)?;
-                fs::remove_file(source)
+                if destination.try_exists()? {
+                    return Err(io::ErrorKind::AlreadyExists.into());
+                }
+                // Directories cannot be hard-linked; rename moves them (the
+                // existence check above keeps the exclusive promise).
+                if source.is_dir() {
+                    fs::rename(source, destination)
+                } else {
+                    fs::hard_link(source, destination)?;
+                    fs::remove_file(source)
+                }
             }
             RenameMode::Replace => fs::rename(source, destination),
         }

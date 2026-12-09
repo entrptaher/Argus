@@ -679,6 +679,684 @@ use native::{Key, exe_from_command, expand};
 #[cfg(windows)]
 pub use native::{delete, list, set_enabled};
 
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use serde_json::Value;
+
+    use super::StartupItem;
+    use crate::actions::ActionError;
+    use crate::meta::MetaStore;
+
+    // ponytail: scope mapping. The user's own LaunchAgents are the only
+    // entries a standard user may change; /Library plists apply to every
+    // user (machine = true) and their changes need administrator rights.
+    const USER_AGENT_LOCATION: &str = "userLaunchAgent";
+    const AGENT_LOCATION: &str = "launchAgent";
+    const DAEMON_LOCATION: &str = "launchDaemon";
+
+    fn io_error(error: &std::io::Error) -> ActionError {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ActionError::AccessDenied,
+            std::io::ErrorKind::NotFound => ActionError::NotFound,
+            _ => ActionError::Failed,
+        }
+    }
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+
+    fn uid() -> u32 {
+        unsafe { getuid() }
+    }
+
+    /// Labels `launchctl print-disabled gui/<uid>` reports as disabled.
+    /// The output is a dictionary print (`"label" => disabled` lines);
+    /// anything unrecognized is skipped, so a format change degrades to
+    /// the plist `Disabled` key alone instead of failing the list.
+    pub(super) fn parse_disabled_services(text: &str) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.contains("=> disabled") {
+                continue;
+            }
+            if let Some(start) = line.find('"')
+                && let Some(end) = line[start + 1..].find('"').map(|e| start + 1 + e)
+                && end > start + 1
+            {
+                out.insert(line[start + 1..end].to_owned());
+            }
+        }
+        out
+    }
+
+    fn disabled_labels() -> std::collections::HashSet<String> {
+        let target = format!("gui/{}", uid());
+        Command::new("/bin/launchctl")
+            .args(["print-disabled", &target])
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| {
+                parse_disabled_services(&String::from_utf8_lossy(&output.stdout))
+            })
+            .unwrap_or_default()
+    }
+
+    /// The job label of the plist at `path`: its `Label` key, else the
+    /// file stem (launchd labels are conventionally the file name).
+    fn label_of(path: &Path) -> String {
+        read_plist(path)
+            .and_then(|value| {
+                value
+                    .get("Label")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .or_else(|| {
+                path.file_stem()
+                    .map(|stem| stem.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default()
+    }
+
+    fn dirs() -> Vec<(&'static str, bool, PathBuf)> {
+        let mut out = Vec::new();
+        if let Some(home) = std::env::var_os("HOME") {
+            out.push((
+                USER_AGENT_LOCATION,
+                false,
+                PathBuf::from(home).join("Library").join("LaunchAgents"),
+            ));
+        }
+        out.push((
+            AGENT_LOCATION,
+            true,
+            PathBuf::from("/Library/LaunchAgents"),
+        ));
+        out.push((
+            DAEMON_LOCATION,
+            true,
+            PathBuf::from("/Library/LaunchDaemons"),
+        ));
+        out
+    }
+
+    /// The plist as JSON via the built-in plutil; None when it cannot be
+    /// converted (the entry is still listed from its file name).
+    fn read_plist(file: &Path) -> Option<Value> {
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-convert", "json", "-o", "-"])
+            .arg(file)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        serde_json::from_slice(&output.stdout).ok()
+    }
+
+    fn quote(arg: &str) -> String {
+        if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+            format!("\"{}\"", arg.replace('\\', "\\\\").replace('"', "\\\""))
+        } else {
+            arg.to_owned()
+        }
+    }
+
+    fn plist_files(dir: &Path) -> Vec<PathBuf> {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = read
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("plist"))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn item_from_plist(
+        location: &'static str,
+        machine: bool,
+        file: &Path,
+        disabled_labels: &std::collections::HashSet<String>,
+    ) -> StartupItem {
+        let file_name = file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = file
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let base = StartupItem {
+            id: format!("{location}|{file_name}"),
+            name: stem.clone(),
+            entry: file_name,
+            command: String::new(),
+            path: None,
+            location,
+            machine,
+            enabled: true,
+            blocked: None,
+            exists: false,
+            publisher: None,
+            description: None,
+            icon: None,
+        };
+        let Some(value) = read_plist(file).filter(Value::is_object) else {
+            // ponytail: an unreadable plist still names a startup entry;
+            // list it with its own path as the command. The file stem
+            // stands in for its label in the disabled-overrides check.
+            return StartupItem {
+                command: file.to_string_lossy().into_owned(),
+                enabled: !disabled_labels.contains(&stem),
+                ..base
+            };
+        };
+        let arguments: Vec<String> = value
+            .get("ProgramArguments")
+            .and_then(Value::as_array)
+            .map(|args| {
+                args.iter()
+                    .filter_map(|arg| arg.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let program = value
+            .get("Program")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| arguments.first().cloned());
+        let command = if arguments.is_empty() {
+            program.clone().unwrap_or_default()
+        } else {
+            arguments.iter().map(|arg| quote(arg)).collect::<Vec<_>>().join(" ")
+        };
+        // Enabled needs both keys: the plist's `Disabled` and launchd's
+        // per-label override (`launchctl disable` keeps its set outside
+        // the plist and survives edits to it).
+        let disabled = value
+            .get("Disabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let label = value
+            .get("Label")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| stem.clone());
+        StartupItem {
+            name: label.clone(),
+            exists: program.as_deref().is_some_and(|path| Path::new(path).is_file()),
+            enabled: !disabled && !disabled_labels.contains(&label),
+            command,
+            path: program,
+            ..base
+        }
+    }
+
+    pub fn list(_meta: &MetaStore) -> Vec<StartupItem> {
+        // One `print-disabled` read for the whole list.
+        let disabled_labels = disabled_labels();
+        let mut out = Vec::new();
+        for (location, machine, dir) in dirs() {
+            for file in plist_files(&dir) {
+                out.push(item_from_plist(location, machine, &file, &disabled_labels));
+            }
+        }
+        out
+    }
+
+    /// The file an ID (`<location>|<file name>`) names, and whether it is a
+    /// machine-scope plist a standard user may not change. Only a plain
+    /// plist file name inside its own directory resolves.
+    fn locate(id: &str) -> Result<(bool, PathBuf), ActionError> {
+        let (location, name) = id.split_once('|').ok_or(ActionError::NotFound)?;
+        if !matches!(location, USER_AGENT_LOCATION | AGENT_LOCATION | DAEMON_LOCATION) {
+            return Err(ActionError::NotFound);
+        }
+        if matches!(name, "" | "." | "..")
+            || name.contains(['\\', '/', ':', '\0'])
+            || !name.to_lowercase().ends_with(".plist")
+        {
+            return Err(ActionError::Refused);
+        }
+        let (_, machine, dir) = dirs()
+            .into_iter()
+            .find(|(loc, _, _)| *loc == location)
+            .ok_or(ActionError::NotFound)?;
+        let path = dir.join(name);
+        if !path.is_file() {
+            return Err(ActionError::NotFound);
+        }
+        Ok((machine, path))
+    }
+
+    fn plutil_failed(output: &std::process::Output, event: &'static str) -> ActionError {
+        crate::diagnostics::warn(
+            event,
+            format!("exit={}", output.status.code().unwrap_or(-1)),
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("permission") || stderr.contains("not permitted") {
+            ActionError::AccessDenied
+        } else {
+            ActionError::Failed
+        }
+    }
+
+    pub fn set_enabled(id: &str, enabled: bool) -> Result<(), ActionError> {
+        let (machine, path) = locate(id)?;
+        if machine {
+            return Err(ActionError::AccessDenied);
+        }
+        let value = if enabled { "NO" } else { "YES" };
+        let output = Command::new("/usr/bin/plutil")
+            .args(["-replace", "Disabled", "-bool", value])
+            .arg(&path)
+            .output()
+            .map_err(|error| io_error(&error))?;
+        if !output.status.success() {
+            return Err(plutil_failed(&output, "startup plutil set Disabled"));
+        }
+        // The plist override alone does not change a job launchd has
+        // already loaded (or not loaded): keep its per-label override
+        // in step. A job that is not loaded refuses the call; that
+        // refusal is ignored because the plist now carries the state
+        // for the next load.
+        let label = label_of(&path);
+        if !label.is_empty() {
+            let verb = if enabled { "enable" } else { "disable" };
+            let target = format!("gui/{}/{label}", uid());
+            let _ = Command::new("/bin/launchctl")
+                .args([verb, &target])
+                .output();
+        }
+        Ok(())
+    }
+
+    pub fn delete(id: &str) -> Result<(), ActionError> {
+        let (machine, path) = locate(id)?;
+        if machine {
+            return Err(ActionError::AccessDenied);
+        }
+        // ponytail: the plist file goes. A job launchd has already loaded
+        // keeps running until it is unloaded or the machine restarts.
+        std::fs::remove_file(&path).map_err(|error| io_error(&error))
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_native::{delete, list, set_enabled};
+
+#[cfg(target_os = "linux")]
+mod linux_native {
+    use std::path::{Path, PathBuf};
+
+    use super::StartupItem;
+    use crate::actions::ActionError;
+    use crate::meta::MetaStore;
+
+    // ponytail: the XDG autostart directories. The user's own
+    // `~/.config/autostart` is the only directory a standard user
+    // may change; `/etc/xdg/autostart` applies to every user
+    // (machine = true) and a user entry shadows it by file name.
+    const USER_AUTOSTART_LOCATION: &str = "userAutostart";
+    const SYSTEM_AUTOSTART_LOCATION: &str = "systemAutostart";
+
+    fn io_error(error: &std::io::Error) -> ActionError {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ActionError::AccessDenied,
+            std::io::ErrorKind::NotFound => ActionError::NotFound,
+            _ => ActionError::Failed,
+        }
+    }
+
+    fn config_home() -> PathBuf {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg);
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(".config");
+        }
+        PathBuf::from(".config")
+    }
+
+    fn user_dir() -> PathBuf {
+        config_home().join("autostart")
+    }
+
+    fn system_dir() -> PathBuf {
+        PathBuf::from("/etc/xdg/autostart")
+    }
+
+    /// The `[Desktop Entry]` keys of one `.desktop` file. Localized
+    /// keys (`Name[fr]`) are ignored: the unlocalized key is kept.
+    #[derive(Default)]
+    struct DesktopEntry {
+        name: Option<String>,
+        exec: Option<String>,
+        hidden: bool,
+    }
+
+    fn parse_desktop(text: &str) -> DesktopEntry {
+        let mut entry = DesktopEntry::default();
+        let mut in_entry = false;
+        for raw in text.lines() {
+            let line = raw.trim();
+            if line.starts_with('[') {
+                in_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_entry {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "Name" if entry.name.is_none() => entry.name = Some(value.to_owned()),
+                "Exec" if entry.exec.is_none() => entry.exec = Some(value.to_owned()),
+                "Hidden" => {
+                    entry.hidden = value.eq_ignore_ascii_case("true");
+                }
+                _ => {}
+            }
+        }
+        entry
+    }
+
+    /// The first token of an `Exec` line (its program). Field codes
+    /// (`%f` and friends) belong to later tokens, so they never
+    /// reach the path.
+    fn exec_program(exec: &str) -> Option<String> {
+        let mut chars = exec.trim().chars().peekable();
+        let mut token = String::new();
+        let mut quoted = false;
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' if quoted => {
+                    if let Some(next) = chars.next() {
+                        token.push(next);
+                    }
+                }
+                '"' => quoted = !quoted,
+                c if !quoted && c.is_whitespace() => break,
+                c => token.push(c),
+            }
+        }
+        (!token.is_empty()).then_some(token)
+    }
+
+    fn is_masked(path: &Path) -> bool {
+        std::fs::read_link(path).is_ok_and(|target| target == Path::new("/dev/null"))
+    }
+
+    fn desktop_files(dir: &Path) -> Vec<PathBuf> {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = read
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"))
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    fn item_from_desktop(
+        location: &'static str,
+        machine: bool,
+        file: &Path,
+        enabled: bool,
+    ) -> StartupItem {
+        let file_name = file
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = file
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parsed = std::fs::read_to_string(file)
+            .map(|text| parse_desktop(&text))
+            .unwrap_or_default();
+        let command = parsed.exec.clone().unwrap_or_default();
+        let program = exec_program(&command);
+        StartupItem {
+            id: format!("{location}|{file_name}"),
+            name: parsed.name.unwrap_or(stem),
+            entry: file_name,
+            command,
+            exists: program
+                .as_deref()
+                .is_some_and(|path| Path::new(path).is_file()),
+            path: program,
+            location,
+            machine,
+            enabled,
+            blocked: None,
+            publisher: None,
+            description: None,
+            icon: None,
+        }
+    }
+
+    pub fn list(_meta: &MetaStore) -> Vec<StartupItem> {
+        // The union of both directories by file name, the user copy
+        // shadowing the system one (the XDG override rule). Enabled
+        // is the effective entry's `Hidden` and the masked-symlink
+        // state: a `/dev/null` symlink in the user directory masks
+        // the entry outright.
+        let mut out = Vec::new();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for file in desktop_files(&user_dir()) {
+            let masked = is_masked(&file);
+            let parsed_hidden = !masked
+                && std::fs::read_to_string(&file)
+                    .map(|text| parse_desktop(&text).hidden)
+                    .unwrap_or(false);
+            if let Some(name) = file.file_name() {
+                seen.insert(name.to_string_lossy().into_owned());
+            }
+            out.push(item_from_desktop(
+                USER_AUTOSTART_LOCATION,
+                false,
+                &file,
+                !masked && !parsed_hidden,
+            ));
+        }
+        for file in desktop_files(&system_dir()) {
+            let name = file
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if seen.contains(&name) {
+                continue;
+            }
+            let hidden = std::fs::read_to_string(&file)
+                .map(|text| parse_desktop(&text).hidden)
+                .unwrap_or(false);
+            out.push(item_from_desktop(
+                SYSTEM_AUTOSTART_LOCATION,
+                true,
+                &file,
+                !hidden,
+            ));
+        }
+        out
+    }
+
+    /// The file names an ID (`<location>|<file name>`) names in both
+    /// directories. Only a plain `.desktop` file name resolves.
+    fn locate(id: &str) -> Result<(bool, PathBuf, PathBuf), ActionError> {
+        let (location, name) = id.split_once('|').ok_or(ActionError::NotFound)?;
+        let machine = match location {
+            USER_AUTOSTART_LOCATION => false,
+            SYSTEM_AUTOSTART_LOCATION => true,
+            _ => return Err(ActionError::NotFound),
+        };
+        if matches!(name, "" | "." | "..")
+            || name.contains(['\\', '/', ':', '\0'])
+            || !name.to_lowercase().ends_with(".desktop")
+        {
+            return Err(ActionError::Refused);
+        }
+        Ok((machine, user_dir().join(name), system_dir().join(name)))
+    }
+
+    /// Sets `Hidden=<true|false>` in the `[Desktop Entry]` section of
+    /// `path`, replacing the existing line or inserting one after
+    /// the section header. Other lines are preserved verbatim.
+    fn set_hidden(path: &Path, hidden: bool) -> Result<(), ActionError> {
+        let text = std::fs::read_to_string(path).map_err(|e| io_error(&e))?;
+        let want = if hidden { "true" } else { "false" };
+        let mut lines: Vec<String> = text.lines().map(str::to_owned).collect();
+        let mut section_at: Option<usize> = None;
+        let mut hidden_at: Option<usize> = None;
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') {
+                if trimmed == "[Desktop Entry]" && section_at.is_none() {
+                    section_at = Some(i);
+                }
+                continue;
+            }
+            if section_at.is_some()
+                && hidden_at.is_none()
+                && trimmed
+                    .split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == "Hidden")
+            {
+                hidden_at = Some(i);
+            }
+        }
+        let new_line = format!("Hidden={want}");
+        match hidden_at {
+            Some(at) => lines[at] = new_line,
+            None => match section_at {
+                Some(at) => lines.insert(at + 1, new_line),
+                None => {
+                    lines.insert(0, "[Desktop Entry]".to_owned());
+                    lines.insert(1, new_line);
+                }
+            },
+        }
+        let mut body = lines.join("\n");
+        body.push('\n');
+        std::fs::write(path, body).map_err(|e| io_error(&e))
+    }
+
+    pub fn set_enabled(id: &str, enabled: bool) -> Result<(), ActionError> {
+        let (_machine, user_file, system_file) = locate(id)?;
+        let user_masked = is_masked(&user_file);
+        let user_exists = std::fs::symlink_metadata(&user_file).is_ok();
+        let system_exists = system_file.is_file();
+        if enabled {
+            if user_masked {
+                // Unmasking is removing the `/dev/null` symlink; any
+                // system entry it masked comes back enabled.
+                return std::fs::remove_file(&user_file).map_err(|e| io_error(&e));
+            }
+            if user_exists {
+                // A user-owned file keeps its customizations: clear
+                // its Hidden flag instead of deleting the file.
+                return set_hidden(&user_file, false);
+            }
+            if system_exists {
+                // Already enabled (no user override).
+                return Ok(());
+            }
+            return Err(ActionError::NotFound);
+        }
+        // Disabling.
+        if user_exists && !user_masked {
+            return set_hidden(&user_file, true);
+        }
+        if user_masked {
+            return Ok(());
+        }
+        if system_exists {
+            // Shadow the system entry with a user copy carrying
+            // Hidden=true (the file content is the system entry's).
+            let dir = user_dir();
+            std::fs::create_dir_all(&dir).map_err(|e| io_error(&e))?;
+            std::fs::copy(&system_file, &user_file).map_err(|e| io_error(&e))?;
+            return set_hidden(&user_file, true);
+        }
+        Err(ActionError::NotFound)
+    }
+
+    pub fn delete(id: &str) -> Result<(), ActionError> {
+        let (_machine, user_file, system_file) = locate(id)?;
+        // Only the user copy may be removed. Deleting it on a system
+        // entry un-shadows that entry; deleting a system-only entry
+        // needs administrator rights.
+        if std::fs::symlink_metadata(&user_file).is_ok() {
+            return std::fs::remove_file(&user_file).map_err(|e| io_error(&e));
+        }
+        if system_file.is_file() {
+            return Err(ActionError::AccessDenied);
+        }
+        Err(ActionError::NotFound)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{exec_program, parse_desktop};
+
+        #[test]
+        fn parses_desktop_entry_keys_and_program() {
+            let parsed = parse_desktop(
+                "[Desktop Entry]\nName=Example App\nExec=\"/opt/my app/run\" --flag %u\nHidden=true\n\n[Other]\nName=Wrong\n",
+            );
+            assert_eq!(parsed.name.as_deref(), Some("Example App"));
+            assert!(parsed.hidden);
+            assert_eq!(exec_program(parsed.exec.as_deref().unwrap()), Some("/opt/my app/run".into()));
+            assert_eq!(exec_program("foo --bar"), Some("foo".into()));
+            assert_eq!(exec_program(""), None);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_native::{delete, list, set_enabled};
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::macos_native::parse_disabled_services;
+
+    #[test]
+    fn disabled_services_parse_tolerantly() {
+        let text = "\n\t{\n\t\t\"com.example.off\" => disabled\n\t\t\"com.example.on\" => enabled\n\t\tweird line\n\t\t\"com.example.also-off\" => disabled\n\t}\n";
+        let set = parse_disabled_services(text);
+        assert!(set.contains("com.example.off"));
+        assert!(set.contains("com.example.also-off"));
+        assert!(!set.contains("com.example.on"));
+        assert_eq!(set.len(), 2);
+        assert!(parse_disabled_services("").is_empty());
+        assert!(parse_disabled_services("garbage\n").is_empty());
+    }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::native::*;

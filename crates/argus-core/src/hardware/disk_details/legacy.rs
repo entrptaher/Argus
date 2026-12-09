@@ -626,6 +626,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn sat_registers_come_from_fixed_format_sense_data() {
         // RECOVERED ERROR, ATA PASS-THROUGH INFORMATION AVAILABLE; ERROR 0,
@@ -659,6 +660,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn sat_check_condition_needs_valid_ata_return_registers() {
         let mut sense = [0; 22];

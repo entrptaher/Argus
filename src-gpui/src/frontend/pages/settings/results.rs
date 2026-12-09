@@ -3,6 +3,8 @@
 use super::*;
 use crate::frontend::recorder;
 use crate::frontend::widgets::{HotkeyMessage, HotkeyMode, ToastKind, service_connected};
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 impl Desktop {
     // ---- Command results --------------------------------------------------------

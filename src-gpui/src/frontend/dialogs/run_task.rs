@@ -74,6 +74,11 @@ impl Desktop {
         if boolean(args, "allPrivileges") && text(args, "identity") == "standard" {
             args["identity"] = json!("administrator");
         }
+        // Only the standard identity exists on macOS.
+        if cfg!(target_os = "macos") {
+            args["identity"] = json!("standard");
+            args["allPrivileges"] = json!(false);
+        }
 
         self.form("value", text(args, "command"), window, cx);
         self.form("taskUser", text(args, "user"), window, cx);
@@ -348,6 +353,12 @@ impl Desktop {
             .is_some_and(|m| m.kind == ModalKind::TaskDanger);
 
         let raw_identity = text(&modal.args, "identity");
+        // Only the standard identity exists on macOS.
+        let raw_identity = if cfg!(target_os = "macos") {
+            "standard"
+        } else {
+            raw_identity
+        };
         let identity = if raw_identity.is_empty() {
             if boolean(&modal.args, "elevated") {
                 "administrator"
@@ -421,7 +432,12 @@ impl Desktop {
             _ => None,
         };
 
-        let identity_options = IDENTITIES
+        let identities: &[&str] = if cfg!(target_os = "macos") {
+            &["standard"]
+        } else {
+            &IDENTITIES
+        };
+        let identity_options = identities
             .iter()
             .map(|&k| identity_label(k))
             .collect::<Vec<_>>();
@@ -630,8 +646,16 @@ impl Desktop {
                                         cx,
                                     ))
                                 })
-                                // 4. Enable all privileges checkbox
-                                .child(self.all_privileges_toggle(id, all_privileges, pending, cx))
+                                // 4. Enable all privileges checkbox (none
+                                // exist beyond the standard identity on macOS)
+                                .when(!cfg!(target_os = "macos"), |d| {
+                                    d.child(self.all_privileges_toggle(
+                                        id,
+                                        all_privileges,
+                                        pending,
+                                        cx,
+                                    ))
+                                })
                                 // 5. Contextual hint / error strip
                                 .child(
                                     div()

@@ -20,6 +20,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(target_os = "linux")]
+#[path = "argus_linux_timer.rs"]
+mod argus_linux_timer;
+
 /// A production implementation of [`Scheduler`] that wraps a [`PlatformDispatcher`].
 ///
 /// This allows GPUI to use the scheduler crate's executor types with the platform's
@@ -127,27 +131,37 @@ impl Scheduler for PlatformScheduler {
 
     #[track_caller]
     fn timer(&self, duration: Duration) -> Timer {
-        let (tx, rx) = oneshot::channel();
-        let dispatcher = self.dispatcher.clone();
+        // Linux uses the sleeping-thread timer in `argus_linux_timer`:
+        // the runnable transit below crashes its Timer thread on the
+        // first expiry in this build (see that module).
+        #[cfg(target_os = "linux")]
+        {
+            return argus_linux_timer::timer(duration);
+        }
+        #[allow(unreachable_code)]
+        {
+            let (tx, rx) = oneshot::channel();
+            let dispatcher = self.dispatcher.clone();
 
-        // Create a runnable that will send the completion signal
-        let location = std::panic::Location::caller();
-        let (runnable, _task) = async_task::Builder::new()
-            .metadata(RunnableMeta {
-                location,
-                spawned: scheduler::SpawnTime(Instant::now()),
-            })
-            .spawn(
-                move |_| async move {
-                    let _ = tx.send(());
-                },
-                move |runnable| {
-                    dispatcher.dispatch_after(duration, runnable);
-                },
-            );
-        runnable.schedule();
+            // Create a runnable that will send the completion signal
+            let location = std::panic::Location::caller();
+            let (runnable, _task) = async_task::Builder::new()
+                .metadata(RunnableMeta {
+                    location,
+                    spawned: scheduler::SpawnTime(Instant::now()),
+                })
+                .spawn(
+                    move |_| async move {
+                        let _ = tx.send(());
+                    },
+                    move |runnable| {
+                        dispatcher.dispatch_after(duration, runnable);
+                    },
+                );
+            runnable.schedule();
 
-        Timer::new(rx)
+            Timer::new(rx)
+        }
     }
 
     fn clock(&self) -> Arc<dyn Clock> {

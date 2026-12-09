@@ -874,6 +874,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     #[ignore = "compares findings with handle counts in a live collector snapshot"]
     fn live_snapshot_reports_extreme_handle_counts() {
         let mut collector = crate::Collector::new(crate::MetaStore::new());

@@ -25,7 +25,12 @@ use argus_core::rules::{ProcessRule, RuleStats};
 use argus_core::services::{ServiceAction, ServiceInfo, StartType};
 use argus_core::startup::StartupItem;
 use argus_core::watch::{WatchAction, WatchView};
+#[cfg(windows)]
 use argus_service::ServiceStatus;
+#[cfg(not(windows))]
+use crate::service::ServiceStatus;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 /// Host-level command failure, wrapping core action errors together with
 /// host-only escalation/service mismatch variants and task/hotkey/updater errors.
@@ -1667,6 +1672,8 @@ impl AppCommand {
 #[cfg(test)]
 mod tests {
     use super::{AppCommand, AppReply, HostActionError};
+    #[cfg(not(windows))]
+    use crate::service as argus_service;
     use serde_json::{Value, json};
 
     /// Every `hold` and `resolve` inside a step file: the command and its

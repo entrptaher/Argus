@@ -785,17 +785,652 @@ mod native {
 
 #[cfg(windows)]
 pub use native::{ServiceCatalog, remains, sweep_caches};
-#[cfg(not(windows))]
+
+#[cfg(target_os = "macos")]
+mod macos_native {
+    use std::process::Command;
+
+    use serde_json::Value;
+
+    use super::{ServiceAction, ServiceInfo, StartType};
+    use crate::actions::ActionError;
+
+    unsafe extern "C" {
+        fn getuid() -> u32;
+    }
+
+    fn uid() -> u32 {
+        unsafe { getuid() }
+    }
+
+    fn io_error(error: &std::io::Error) -> ActionError {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ActionError::AccessDenied,
+            std::io::ErrorKind::NotFound => ActionError::NotFound,
+            _ => ActionError::Failed,
+        }
+    }
+
+    fn run(args: &[&str]) -> Result<std::process::Output, ActionError> {
+        Command::new("/bin/launchctl")
+            .args(args)
+            .output()
+            .map_err(|error| io_error(&error))
+    }
+
+    /// A failed launchctl call by what launchd said: a service it cannot find
+    /// is gone, a permission refusal needs administrator rights.
+    fn launchctl_error(output: &std::process::Output) -> ActionError {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("could not find service") {
+            ActionError::NotFound
+        } else if stderr.contains("not permitted") || stderr.contains("permission") {
+            ActionError::AccessDenied
+        } else {
+            ActionError::Failed
+        }
+    }
+
+    fn run_checked(args: &[&str], event: &'static str) -> Result<(), ActionError> {
+        let output = run(args)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        crate::diagnostics::warn(
+            event,
+            format!("exit={}", output.status.code().unwrap_or(-1)),
+        );
+        Err(launchctl_error(&output))
+    }
+
+    /// Labels `launchctl print-disabled gui/<uid>` reports as disabled.
+    /// Lines look like `"label" => disabled`; anything else is skipped.
+    fn disabled_labels() -> std::collections::HashSet<String> {
+        let target = format!("gui/{}", uid());
+        let Ok(output) = run(&["print-disabled", &target]) else {
+            return std::collections::HashSet::new();
+        };
+        if !output.status.success() {
+            return std::collections::HashSet::new();
+        }
+        let mut out = std::collections::HashSet::new();
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let line = line.trim();
+            if !line.contains("=> disabled") {
+                continue;
+            }
+            if let Some(start) = line.find('"')
+                && let Some(end) = line[start + 1..].find('"').map(|e| start + 1 + e)
+                && end > start + 1
+            {
+                out.insert(line[start + 1..end].to_owned());
+            }
+        }
+        out
+    }
+
+    /// Whether `label` is loaded in this user's gui domain. System-domain
+    /// jobs are not, and changing them needs root.
+    fn in_gui_domain(label: &str) -> bool {
+        let target = format!("gui/{}/{label}", uid());
+        run(&["print", &target])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    struct Row {
+        label: String,
+        pid: u32,
+        path: Option<String>,
+    }
+
+    fn json_str(object: &Value, keys: &[&str]) -> Option<String> {
+        keys.iter()
+            .find_map(|key| object.get(*key).and_then(Value::as_str).map(str::to_owned))
+    }
+
+    fn json_u32(object: &Value, keys: &[&str]) -> u32 {
+        for key in keys {
+            match object.get(*key) {
+                Some(Value::Number(number)) => {
+                    if let Some(pid) = number.as_u64() {
+                        return u32::try_from(pid).unwrap_or(u32::MAX);
+                    }
+                }
+                Some(Value::String(text)) => {
+                    if let Ok(pid) = text.trim().parse() {
+                        return pid;
+                    }
+                }
+                _ => {}
+            }
+        }
+        0
+    }
+
+    fn row_from_json(label_hint: Option<&str>, object: &Value) -> Option<Row> {
+        let label = json_str(object, &["label", "Label", "name", "Name"])
+            .or_else(|| label_hint.map(str::to_owned))?;
+        if label.is_empty() {
+            return None;
+        }
+        let path = json_str(object, &["path", "Path", "program", "Program"]).or_else(|| {
+            object
+                .get("ProgramArguments")
+                .and_then(Value::as_array)
+                .and_then(|args| args.first())
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        });
+        // ponytail: the JSON shape is not observable on macOS versions whose
+        // launchctl rejects `-j` (it is treated as a service name there), so
+        // key spellings are matched tolerantly and the exit status, which
+        // ServiceInfo has no field for, is dropped.
+        Some(Row {
+            label,
+            pid: json_u32(object, &["pid", "PID", "processId", "ProcessId"]),
+            path,
+        })
+    }
+
+    fn parse_json_rows(bytes: &[u8]) -> Result<Vec<Row>, ActionError> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|_| ActionError::Failed)?;
+        let mut rows = Vec::new();
+        match &value {
+            Value::Array(items) => {
+                rows.extend(items.iter().filter_map(|item| row_from_json(None, item)));
+            }
+            Value::Object(map) => {
+                if let Some(items) = map.get("services").and_then(Value::as_array) {
+                    rows.extend(items.iter().filter_map(|item| row_from_json(None, item)));
+                } else if let Some(row) = row_from_json(None, &value) {
+                    rows.push(row);
+                } else {
+                    for (label, item) in map {
+                        if let Some(row) = row_from_json(Some(label), item) {
+                            rows.push(row);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        if rows.is_empty() {
+            // An unrecognized shape counts as unsupported, so the caller
+            // falls back to the text listing.
+            return Err(ActionError::Failed);
+        }
+        Ok(rows)
+    }
+
+    fn parse_text_rows(text: &str) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for line in text.lines() {
+            // Columns are PID, Status, Label, separated by tabs. The Status
+            // column holds the last exit status, which ServiceInfo has no
+            // field for, so only the PID and the label are kept.
+            let Some((pid_text, rest)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some((_status, label)) = rest.split_once('\t') else {
+                continue;
+            };
+            if pid_text == "PID" {
+                continue;
+            }
+            let label = label.trim();
+            if label.is_empty() {
+                continue;
+            }
+            rows.push(Row {
+                label: label.to_owned(),
+                pid: pid_text.trim().parse().unwrap_or(0),
+                path: None,
+            });
+        }
+        rows
+    }
+
+    fn list_text_rows() -> Result<Vec<Row>, ActionError> {
+        let output = run(&["list"])?;
+        if !output.status.success() {
+            crate::diagnostics::warn(
+                "service list launchctl",
+                format!("exit={}", output.status.code().unwrap_or(-1)),
+            );
+            return Err(launchctl_error(&output));
+        }
+        Ok(parse_text_rows(&String::from_utf8_lossy(&output.stdout)))
+    }
+
+    /// The `launchctl list -j` listing where this launchctl supports it,
+    /// otherwise the text listing.
+    fn list_rows() -> Result<Vec<Row>, ActionError> {
+        if let Ok(output) = run(&["list", "-j"])
+            && output.status.success()
+            && let Ok(rows) = parse_json_rows(&output.stdout)
+        {
+            return Ok(rows);
+        }
+        // ponytail: `launchctl list` has one text format; that is the
+        // fallback for versions without `-j` (the observed case here).
+        list_text_rows()
+    }
+
+    /// Jobs in this user's domain, with display name equal to the label:
+    /// launchd has no localized display name, start type or account.
+    #[derive(Default)]
+    pub struct ServiceCatalog;
+
+    impl ServiceCatalog {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn invalidate(&self, _name: &str) {}
+
+        pub fn list(&self) -> Result<Vec<ServiceInfo>, ActionError> {
+            // One `print-disabled` read per list: a disabled label is
+            // the only start type launchd reports here; everything
+            // else stays unknown (None), never a guessed Manual/Auto.
+            let disabled = disabled_labels();
+            let mut out: Vec<ServiceInfo> = list_rows()?
+                .into_iter()
+                .map(|row| ServiceInfo {
+                    display_name: row.label.clone(),
+                    // A listed job that is not running has exited (or never
+                    // started); launchd reports no other states here.
+                    state: if row.pid > 0 { "running" } else { "stopped" },
+                    start_type: disabled.contains(&row.label).then_some("disabled"),
+                    pending_start_type: None,
+                    registry_start_type_allowed: false,
+                    // ponytail: a running job in the user's domain can be
+                    // stopped with bootout; system-domain jobs report the
+                    // same until a control call refuses them.
+                    can_stop: row.pid > 0,
+                    shared: false,
+                    name: row.label,
+                    pid: row.pid,
+                    path: row.path.map(Into::into),
+                    description: None,
+                    account: None,
+                })
+                .collect();
+            out.sort_by_cached_key(|s| s.display_name.to_lowercase());
+            Ok(out)
+        }
+
+        pub fn control(&self, name: &str, action: ServiceAction) -> Result<(), ActionError> {
+            // ponytail: one extra `launchctl print` per control call decides
+            // the domain. A system-domain (daemon) job needs root; refuse it
+            // here instead of addressing it in the gui domain.
+            if !in_gui_domain(name) {
+                return Err(ActionError::AccessDenied);
+            }
+            let target = format!("gui/{}/{name}", uid());
+            match action {
+                // `kickstart -k` starts a stopped job and restarts a running
+                // one. Booting out first would unload the job, and a
+                // following kickstart could not find it.
+                ServiceAction::Start | ServiceAction::Restart => {
+                    run_checked(&["kickstart", "-k", &target], "service kickstart launchctl")
+                }
+                // bootout unloads the job from the gui domain, it does not
+                // merely stop-and-keep-loaded like the legacy `stop`.
+                ServiceAction::Stop => {
+                    run_checked(&["bootout", &target], "service bootout launchctl")
+                }
+            }
+        }
+
+        pub fn set_start_type(&self, name: &str, start: StartType) -> Result<(), ActionError> {
+            if !in_gui_domain(name) {
+                return Err(ActionError::AccessDenied);
+            }
+            let target = format!("gui/{}/{name}", uid());
+            match start {
+                StartType::Disabled => {
+                    run_checked(&["disable", &target], "service disable launchctl")
+                }
+                // ponytail: launchd has no delayed-autostart or demand-only
+                // counterpart; only the disabled override differs.
+                StartType::Auto | StartType::AutoDelayed | StartType::Manual => {
+                    run_checked(&["enable", &target], "service enable launchctl")
+                }
+            }
+        }
+
+        /// There is no registry on macOS, so the Windows registry path of a
+        /// start-type change has no equivalent here.
+        pub fn set_start_type_in_registry(
+            &self,
+            _name: &str,
+            _start: StartType,
+        ) -> Result<(), ActionError> {
+            Err(ActionError::UnsupportedPlatform)
+        }
+
+        /// launchd has no SCM-style delete; a user job's plist is removed
+        /// from the Startup page instead.
+        pub fn delete(&self, _name: &str) -> Result<(), ActionError> {
+            Err(ActionError::UnsupportedPlatform)
+        }
+    }
+
+    /// Whether launchd still has `name` in the gui or the system domain.
+    pub fn remains(name: &str) -> bool {
+        if in_gui_domain(name) {
+            return true;
+        }
+        let target = format!("system/{name}");
+        run(&["print", &target])
+            .map(|output| output.status.success())
+            .unwrap_or(false)
+    }
+
+    /// The macOS backend keeps no cache to sweep.
+    pub fn sweep_caches() {}
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_native::{ServiceCatalog, remains, sweep_caches};
+
+#[cfg(target_os = "linux")]
+mod linux_native {
+    use std::process::Command;
+
+    use super::{ServiceAction, ServiceInfo, StartType};
+    use crate::actions::ActionError;
+
+    fn io_error(error: &std::io::Error) -> ActionError {
+        match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ActionError::AccessDenied,
+            std::io::ErrorKind::NotFound => ActionError::NotFound,
+            _ => ActionError::Failed,
+        }
+    }
+
+    /// Runs `systemctl` (with `--user` inserted for user units) and
+    /// returns its output. The tool is found on `PATH`; there is no
+    /// absolute-path source worth trusting on every distro.
+    fn run(user: bool, args: &[&str]) -> Result<std::process::Output, ActionError> {
+        let mut command = Command::new("systemctl");
+        if user {
+            command.arg("--user");
+        }
+        command.args(args).stdin(std::process::Stdio::null());
+        command.output().map_err(|error| io_error(&error))
+    }
+
+    /// A failed systemctl call by what it said: a unit it cannot find
+    /// is gone, a permission refusal needs administrator rights.
+    fn systemctl_error(output: &std::process::Output) -> ActionError {
+        let stderr = String::from_utf8_lossy(&output.stderr).to_lowercase();
+        if stderr.contains("not loaded")
+            || stderr.contains("could not be found")
+            || stderr.contains("does not exist")
+            || stderr.contains("no such")
+        {
+            ActionError::NotFound
+        } else if stderr.contains("not permitted")
+            || stderr.contains("permission")
+            || stderr.contains("access denied")
+        {
+            ActionError::AccessDenied
+        } else {
+            ActionError::Failed
+        }
+    }
+
+    fn run_checked(user: bool, args: &[&str], event: &'static str) -> Result<(), ActionError> {
+        let output = run(user, args)?;
+        if output.status.success() {
+            return Ok(());
+        }
+        crate::diagnostics::warn(
+            event,
+            format!("exit={}", output.status.code().unwrap_or(-1)),
+        );
+        Err(systemctl_error(&output))
+    }
+
+    /// Whether `name` loads in this user's systemd instance. Asked
+    /// once per control call (`systemctl show` per unit only on
+    /// control actions, never during the list).
+    fn is_user_unit(name: &str) -> bool {
+        run(true, &["show", "--property=LoadState", "--value", name])
+            .map(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).trim() == "loaded"
+            })
+            .unwrap_or(false)
+    }
+
+    fn is_root() -> bool {
+        let euid = unsafe { libc::geteuid() };
+        euid == 0
+    }
+
+    /// The scope prefix a control call needs, or the refusal a
+    /// system unit gets from an unprivileged caller.
+    fn control_scope(name: &str) -> Result<bool, ActionError> {
+        if is_user_unit(name) {
+            Ok(true)
+        } else if is_root() {
+            Ok(false)
+        } else {
+            Err(ActionError::AccessDenied)
+        }
+    }
+
+    /// systemd's `SUB` word mapped onto the model's state names.
+    /// The detail beyond running/stopped is best-effort: the list
+    /// shows the transitional words systemd reports.
+    fn service_state(active: &str, sub: &str) -> &'static str {
+        match sub {
+            "running" => "running",
+            "auto-restart" | "start" | "start-pre" => "startPending",
+            "stop" | "stop-sigterm" | "stop-post" | "stopping" => "stopPending",
+            "paused" => "paused",
+            "reloading" => "continuePending",
+            _ if active == "active" => "running",
+            _ if active == "activating" => "startPending",
+            _ if active == "deactivating" => "stopPending",
+            _ => "stopped",
+        }
+    }
+
+    struct Row {
+        unit: String,
+        state: &'static str,
+        description: Option<String>,
+    }
+
+    /// One `list-units --plain --no-legend` read: `UNIT LOAD ACTIVE
+    /// SUB DESCRIPTION...` per line. The description is the rest of
+    /// the line after the fourth column.
+    fn list_units(user: bool) -> Result<Vec<Row>, ActionError> {
+        let output = run(
+            user,
+            &[
+                "list-units",
+                "--type=service",
+                "--all",
+                "--no-legend",
+                "--plain",
+            ],
+        )?;
+        if !output.status.success() {
+            crate::diagnostics::warn(
+                if user {
+                    "service list systemctl --user"
+                } else {
+                    "service list systemctl"
+                },
+                format!("exit={}", output.status.code().unwrap_or(-1)),
+            );
+            return Err(systemctl_error(&output));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut out = Vec::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let (Some(unit), Some(_load), Some(active), Some(sub)) = (
+                fields.next(),
+                fields.next(),
+                fields.next(),
+                fields.next(),
+            ) else {
+                continue;
+            };
+            if !unit.ends_with(".service") {
+                continue;
+            }
+            let description: String = fields.collect::<Vec<_>>().join(" ");
+            out.push(Row {
+                unit: unit.to_owned(),
+                state: service_state(active, sub),
+                description: (!description.is_empty()).then_some(description),
+            });
+        }
+        Ok(out)
+    }
+
+    /// System and user units in one list, display name equal to the
+    /// unit name: systemd has no localized display name here, and
+    /// the start type is only known from a per-unit `show`, which
+    /// this phase keeps to control actions (start type stays
+    /// unknown, as on macOS).
+    ///
+    /// ponytail: a user unit and a system unit with the same name
+    /// both appear; a control call prefers the user scope (the only
+    /// one an unprivileged caller may act on). Ceiling: a scope
+    /// field on the model if the UI ever needs to tell them apart.
+    #[derive(Default)]
+    pub struct ServiceCatalog;
+
+    impl ServiceCatalog {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn invalidate(&self, _name: &str) {}
+
+        pub fn list(&self) -> Result<Vec<ServiceInfo>, ActionError> {
+            let mut rows = list_units(false)?;
+            // A host without a user instance (no session bus) still
+            // lists its system units; the user read degrades to
+            // empty instead of failing the whole list.
+            if let Ok(user_rows) = list_units(true) {
+                rows.extend(user_rows);
+            }
+            let mut out: Vec<ServiceInfo> = rows
+                .into_iter()
+                .map(|row| ServiceInfo {
+                    display_name: row.unit.clone(),
+                    state: row.state,
+                    // ponytail: only a running unit can be stopped
+                    // without a start first; systemd reports no
+                    // ACCEPT_STOP equivalent in this listing.
+                    can_stop: row.state == "running",
+                    shared: false,
+                    name: row.unit,
+                    description: row.description.map(Into::into),
+                    ..Default::default()
+                })
+                .collect();
+            out.sort_by_cached_key(|s| s.display_name.to_lowercase());
+            Ok(out)
+        }
+
+        pub fn control(&self, name: &str, action: ServiceAction) -> Result<(), ActionError> {
+            // One extra `systemctl --user show` per control call
+            // decides the scope; a system unit needs root.
+            let user = control_scope(name)?;
+            let verb = match action {
+                ServiceAction::Start => "start",
+                ServiceAction::Stop => "stop",
+                ServiceAction::Restart => "restart",
+            };
+            run_checked(user, &[verb, name], "service control systemctl")
+        }
+
+        pub fn set_start_type(&self, name: &str, start: StartType) -> Result<(), ActionError> {
+            let user = control_scope(name)?;
+            let verb = match start {
+                StartType::Disabled => "mask",
+                // ponytail: systemd has no delayed-autostart or
+                // demand-only counterparts to `enable`/`disable`;
+                // Manual is `disable` (startable on demand).
+                StartType::Auto | StartType::AutoDelayed => "enable",
+                StartType::Manual => "disable",
+            };
+            run_checked(user, &[verb, name], "service start-type systemctl")
+        }
+
+        /// There is no registry on Linux, so the Windows registry
+        /// path of a start-type change has no equivalent here.
+        pub fn set_start_type_in_registry(
+            &self,
+            _name: &str,
+            _start: StartType,
+        ) -> Result<(), ActionError> {
+            Err(ActionError::UnsupportedPlatform)
+        }
+
+        /// systemd unit files are owned by root or the user who
+        /// wrote them; deleting one is the Startup page's job for
+        /// user units, and there is no SCM-style delete here.
+        pub fn delete(&self, _name: &str) -> Result<(), ActionError> {
+            Err(ActionError::UnsupportedPlatform)
+        }
+    }
+
+    /// Whether systemd still knows `name` (user or system scope).
+    pub fn remains(name: &str) -> bool {
+        if is_user_unit(name) {
+            return true;
+        }
+        run(false, &["show", "--property=LoadState", "--value", name])
+            .map(|output| {
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).trim() == "loaded"
+            })
+            .unwrap_or(false)
+    }
+
+    /// The Linux backend keeps no cache to sweep.
+    pub fn sweep_caches() {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::service_state;
+
+        #[test]
+        fn systemd_sub_words_map_to_model_states() {
+            assert_eq!(service_state("active", "running"), "running");
+            assert_eq!(service_state("inactive", "dead"), "stopped");
+            assert_eq!(service_state("failed", "failed"), "stopped");
+            assert_eq!(service_state("activating", "start"), "startPending");
+            assert_eq!(service_state("deactivating", "stop"), "stopPending");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_native::{ServiceCatalog, remains, sweep_caches};
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 #[derive(Default)]
 pub struct ServiceCatalog;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 impl ServiceCatalog {
     pub fn new() -> Self {
         Self
     }
     pub fn invalidate(&self, _name: &str) {}
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 pub fn sweep_caches() {}
 #[cfg(all(test, windows))]
 use native::{

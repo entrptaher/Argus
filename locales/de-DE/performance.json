@@ -539,7 +539,9 @@
     "utilSource": {
       "windows": "Windows-Engines",
       "process": "Prozess-Engine-Zähler",
-      "nvml": "NVIDIA-GPU-Kern"
+      "nvml": "NVIDIA-GPU-Kern",
+      "macos": "IOKit-Engines",
+      "linux": "Linux-Engines"
     },
     "engineUtilization": "Engine-Auslastung",
     "dedicatedMemory": "Dedizierter GPU-Speicher",

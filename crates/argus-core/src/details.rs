@@ -311,6 +311,319 @@ mod native {
 #[cfg(windows)]
 pub use native::*;
 
+#[cfg(target_os = "macos")]
+mod native_macos {
+    use std::ffi::CStr;
+
+    use super::{PriorityClass, ProcessDetails};
+
+    fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let n = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                (&mut info as *mut libc::proc_bsdinfo).cast(),
+                size_of::<libc::proc_bsdinfo>() as libc::c_int,
+            )
+        };
+        (n == size_of::<libc::proc_bsdinfo>() as libc::c_int && info.pbi_pid == pid as u32)
+            .then_some(info)
+    }
+
+    pub fn query(pid: u32, _path: Option<&str>) -> ProcessDetails {
+        let mut d = ProcessDetails {
+            pid,
+            ..Default::default()
+        };
+        let Some(bsd) = bsd_info(pid) else {
+            // TBSDINFO refused (another user's process): the uid is
+            // still in the KERN_PROC roster, so the user can be named
+            // even though the process stays inaccessible.
+            d.user = roster_uid(pid).and_then(user_name);
+            return d;
+        };
+        d.accessible = true;
+        d.command_line = command_line(pid);
+        d.user = user_name(bsd.pbi_uid);
+        d.priority_class = nice_of(pid).map(priority_class);
+        // ponytail: integrity, elevation and architecture have no macOS
+        // source in this model (no token levels, no PE machine types), and
+        // version_info reads Windows PE resources. They stay unknown rather
+        // than simulated. Ceiling: fill architecture from `proc_pidinfo`
+        // CPU type ever only if the model grows a use for it.
+        d
+    }
+
+    /// One process's executable path, on its own (`proc_pidpath`).
+    pub fn image_path_of(pid: u32) -> Option<String> {
+        let pid = libc::pid_t::try_from(pid).ok()?;
+        if pid <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; 4096];
+        let n = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n <= 0 {
+            return None;
+        }
+        let bytes = &buf[..(n as usize).min(buf.len())];
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
+    /// The full argument list via `KERN_PROCARGS2` (CTL_KERN=1, id 49):
+    /// an `int` argc, the executable path as a C string, zero padding up to
+    /// the first argument, then argc NUL-separated argument strings.
+    fn command_line(pid: u32) -> Option<String> {
+        let mut mib: [libc::c_int; 3] = [
+            libc::CTL_KERN,
+            libc::KERN_PROCARGS2,
+            libc::pid_t::try_from(pid).ok()?,
+        ];
+        let mut len = 0usize;
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len < size_of::<libc::c_int>() || len > 512 * 1024 {
+            return None;
+        }
+        let mut buf = vec![0u8; len];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                3,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+        buf.truncate(len);
+        let argc =
+            i32::from_ne_bytes(buf[..size_of::<libc::c_int>()].try_into().ok()?).max(0) as usize;
+        if argc == 0 {
+            return None;
+        }
+        let cstring_end = |from: usize| buf[from..].iter().position(|&b| b == 0).map(|e| from + e);
+        // Skip argc, then the executable path string.
+        let mut pos = cstring_end(size_of::<libc::c_int>())? + 1;
+        // Arguments follow the padding zeros after the executable path.
+        while pos < buf.len() && buf[pos] == 0 {
+            pos += 1;
+        }
+        let mut args = Vec::new();
+        for _ in 0..argc.min(256) {
+            let end = cstring_end(pos)?;
+            if end == pos {
+                break;
+            }
+            args.push(String::from_utf8_lossy(&buf[pos..end]).into_owned());
+            pos = end + 1;
+        }
+        (!args.is_empty()).then(|| args.join(" "))
+    }
+
+    /// Real uid from `KERN_PROC_PID`: `kp_eproc.e_pcred.p_ruid` at
+    /// byte 392 of the 648-byte kinfo (extern_proc 296 + eproc 16 +
+    /// the 72-byte pcred lock + the 8-byte ucred pointer; verified
+    /// against the SDK headers). The roster answers for every pid,
+    /// unlike TBSDINFO.
+    fn roster_uid(pid: u32) -> Option<libc::uid_t> {
+        let mut mib: [libc::c_int; 4] = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            libc::pid_t::try_from(pid).ok()?,
+        ];
+        let mut buf = vec![0u8; 648];
+        let mut len = buf.len();
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                4,
+                buf.as_mut_ptr().cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || len < 396 {
+            return None;
+        }
+        buf.get(392..396)
+            .map(|bytes| u32::from_le_bytes(bytes.try_into().expect("4 bytes")))
+    }
+
+    fn user_name(uid: libc::uid_t) -> Option<String> {
+        let pw = unsafe { libc::getpwuid(uid) };
+        if pw.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr((*pw).pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn nice_of(pid: u32) -> Option<libc::c_int> {
+        // SAFETY of the errno reset: -1 is a valid nice value, so clear
+        // errno first and only treat -1 as failure when errno says so.
+        unsafe { *libc::__error() = 0 };
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        if nice == -1 && unsafe { *libc::__error() } != 0 {
+            return None;
+        }
+        Some(nice)
+    }
+
+    /// The same bands `actions::Priority::from_nice` uses on macOS.
+    ///
+    /// ponytail: nice-to-class thresholds live in two places (actions and
+    /// here) because the enums differ; unify if a third reader appears.
+    fn priority_class(nice: libc::c_int) -> PriorityClass {
+        if nice <= -16 {
+            PriorityClass::Realtime
+        } else if nice <= -8 {
+            PriorityClass::High
+        } else if nice < 0 {
+            PriorityClass::AboveNormal
+        } else if nice == 0 {
+            PriorityClass::Normal
+        } else if nice <= 14 {
+            PriorityClass::BelowNormal
+        } else {
+            PriorityClass::Idle
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use native_macos::*;
+
+#[cfg(target_os = "linux")]
+mod native_linux {
+    use std::ffi::CStr;
+
+    use super::{PriorityClass, ProcessDetails};
+
+    pub fn query(pid: u32, _path: Option<&str>) -> ProcessDetails {
+        let mut d = ProcessDetails {
+            pid,
+            ..Default::default()
+        };
+        // `/proc/<pid>/status` answers for every pid on a default
+        // mount; a refused read (another user's process under
+        // `hidepid`, or a pid that has exited) leaves the process
+        // inaccessible, exactly as a refused TBSDINFO read does on
+        // macOS.
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+            return d;
+        };
+        let mut uid: Option<libc::uid_t> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                uid = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse().ok());
+                break;
+            }
+        }
+        d.accessible = true;
+        d.command_line = command_line(pid);
+        d.user = uid.and_then(user_name);
+        d.priority_class = nice_of(pid).map(priority_class);
+        // ponytail: integrity, elevation and architecture have no
+        // Linux source in this model (no token levels, no PE
+        // machine types), and version_info reads Windows PE
+        // resources. They stay unknown rather than simulated, as on
+        // macOS.
+        d
+    }
+
+    /// One process's executable path, on its own (the `exe` symlink).
+    pub fn image_path_of(pid: u32) -> Option<String> {
+        let target = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+        let text = target.to_string_lossy().into_owned();
+        let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
+        (!text.is_empty()).then(|| text.to_owned())
+    }
+
+    /// The full argument list from the NUL-separated
+    /// `/proc/<pid>/cmdline`, joined with spaces.
+    fn command_line(pid: u32) -> Option<String> {
+        let bytes = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        if bytes.is_empty() || bytes.len() > 512 * 1024 {
+            return None;
+        }
+        let args: Vec<String> = bytes
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        (!args.is_empty()).then(|| args.join(" "))
+    }
+
+    fn user_name(uid: libc::uid_t) -> Option<String> {
+        let pw = unsafe { libc::getpwuid(uid) };
+        if pw.is_null() {
+            return None;
+        }
+        let name = unsafe { CStr::from_ptr((*pw).pw_name) }
+            .to_string_lossy()
+            .into_owned();
+        (!name.is_empty()).then_some(name)
+    }
+
+    fn nice_of(pid: u32) -> Option<libc::c_int> {
+        // SAFETY of the errno reset: -1 is a valid nice value, so
+        // clear errno first and only treat -1 as failure when errno
+        // says so (`__errno_location` is glibc's thread-local).
+        unsafe { *libc::__errno_location() = 0 };
+        let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+        if nice == -1 && unsafe { *libc::__errno_location() } != 0 {
+            return None;
+        }
+        Some(nice)
+    }
+
+    /// The same bands `actions::Priority::from_nice` uses on Linux.
+    ///
+    /// ponytail: nice-to-class thresholds live in two places (actions
+    /// and here) because the enums differ; unify if a third reader
+    /// appears.
+    fn priority_class(nice: libc::c_int) -> PriorityClass {
+        if nice <= -16 {
+            PriorityClass::Realtime
+        } else if nice <= -8 {
+            PriorityClass::High
+        } else if nice < 0 {
+            PriorityClass::AboveNormal
+        } else if nice == 0 {
+            PriorityClass::Normal
+        } else if nice <= 14 {
+            PriorityClass::BelowNormal
+        } else {
+            PriorityClass::Idle
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use native_linux::*;
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;

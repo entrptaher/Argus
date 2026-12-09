@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn utilization(value: f64) -> Option<f32> {
     (value.is_finite() && value > 0.0).then_some(value.min(100.0) as f32)
 }

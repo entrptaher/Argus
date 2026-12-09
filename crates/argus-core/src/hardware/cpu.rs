@@ -488,6 +488,56 @@ pub fn cpu_info() -> CpuInfo {
     info
 }
 
+/// macOS identity from sysctl: brand string, processor counts, the
+/// performance/efficiency core split (`hw.perflevel*`), cache sizes and
+/// the hypervisor-support flag. Vendor, family/model/stepping and
+/// per-thread topology stay unknown (0 / empty): the perflevel sysctls
+/// do not say which logical processor numbers are which kind, so no
+/// thread rows are fabricated. Temperatures, fans, and per-core power
+/// remain unknown on macOS v1 (SMC lives in `sensors.rs`).
+#[cfg(target_os = "macos")]
+pub fn cpu_info() -> CpuInfo {
+    use super::macos::{sysctl_string, sysctl_u32, sysctl_u64};
+
+    let positive = |name: &str| sysctl_u32(name).filter(|&n| n > 0);
+    let logical = positive("hw.logicalcpu")
+        .or_else(|| positive("hw.ncpu"))
+        .unwrap_or(1);
+    let cores = positive("hw.physicalcpu").unwrap_or(logical);
+    // perflevel0 is the performance level and perflevel1 the efficiency
+    // level on Apple Silicon (verified: their `.name` sysctls read
+    // "Performance"/"Efficiency"). A third level only counts as
+    // low-power cores when it names itself so.
+    let performance_cores = positive("hw.perflevel0.physicalcpu").unwrap_or(0);
+    let efficiency_cores = positive("hw.perflevel1.physicalcpu").unwrap_or(0);
+    let low_power_cores = (sysctl_string("hw.perflevel2.name")
+        .is_some_and(|name| name.to_ascii_lowercase().contains("low")))
+    .then(|| positive("hw.perflevel2.physicalcpu").unwrap_or(0))
+    .unwrap_or(0);
+    let hybrid = performance_cores > 0
+        && (efficiency_cores > 0 || low_power_cores > 0);
+    CpuInfo {
+        name: sysctl_string("machdep.cpu.brand_string")
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default(),
+        // Only a real sysctl vendor string counts; the brand text is not
+        // parsed into a CPUID-style vendor to avoid guessing.
+        vendor: sysctl_string("machdep.cpu.vendor").unwrap_or_default(),
+        sockets: 1,
+        cores,
+        logical,
+        hybrid,
+        performance_cores,
+        efficiency_cores,
+        low_power_cores,
+        l1: sysctl_u64("hw.l1icachesize").unwrap_or(0),
+        l2: sysctl_u64("hw.l2cachesize").unwrap_or(0),
+        l3: sysctl_u64("hw.l3cachesize").unwrap_or(0),
+        virtualization: sysctl_u32("kern.hv_support") == Some(1),
+        ..Default::default()
+    }
+}
+
 #[cfg(any(windows, test))]
 const VALID_MHZ: std::ops::RangeInclusive<u32> = 100..=12000;
 

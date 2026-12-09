@@ -855,4 +855,36 @@ mod tests {
             Some(0)
         );
     }
+
+    #[test]
+    fn no_battery_tab_without_a_battery() {
+        use argus_core::{
+            Snapshot,
+            hardware::{BatteryInfo, BatteryStats, Hardware},
+        };
+        let devices = |batteries: Vec<BatteryStats>| {
+            let snapshot = Snapshot {
+                hardware: Hardware {
+                    batteries,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            available_devices(Some(&snapshot), Palette::default())
+        };
+        // A desktop has no battery device, so the rail offers none.
+        assert!(devices(Vec::new()).iter().all(|device| device.kind != "battery"));
+        let one = devices(vec![BatteryStats {
+            info: std::sync::Arc::new(BatteryInfo {
+                id: "0".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }]);
+        assert_eq!(
+            one.iter().filter(|d| d.kind == "battery").count(),
+            1,
+            "a present battery still gets its tab"
+        );
+    }
 }

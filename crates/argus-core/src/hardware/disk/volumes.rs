@@ -277,6 +277,7 @@ mod tests {
             size: 100,
             bus: "nvme",
             ssd: Some(true),
+            smart_failed: None,
             removable: false,
             volumes: vec![letter.into()],
         };

@@ -534,7 +534,9 @@
     "utilSource": {
       "windows": "Windowsエンジン",
       "process": "プロセスエンジン",
-      "nvml": "NVIDIA GPUコア"
+      "nvml": "NVIDIA GPUコア",
+      "macos": "IOKitエンジン",
+      "linux": "Linuxエンジン"
     },
     "engineUtilization": "エンジン使用率",
     "dedicatedMemory": "専用 GPU メモリ",

@@ -769,6 +769,613 @@ use native::beneath;
 #[cfg(windows)]
 pub use native::{scan, validate_paths};
 
+#[cfg(target_os = "macos")]
+mod native {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        Cursor, HandleLocker, HandleSummary, MAX_HANDLES, MAX_LOCKERS, MAX_PATH_BYTES,
+        PathValidationError, ScanEvent,
+    };
+    use crate::error::ActionError;
+    use crate::identity::ProcessBirthMs;
+
+    /// `PROC_PIDFDVNODEPATHINFO` in <sys/proc_info.h>; the `libc` crate does
+    // not carry the `proc_pidfdinfo` flavor constants.
+    const PROC_PIDFDVNODEPATHINFO: libc::c_int = 2;
+    // `struct vnode_fdinfowithpath` layout (SDK <sys/proc_info.h>):
+    // `proc_fileinfo` (24 bytes), then `vnode_info_path` whose
+    // `vnode_info` is `vinfo_stat` (136 bytes) + type/pad (8) + `fsid_t`
+    // (8) = 152 bytes, so `vip_path` starts at 176. Inside `vinfo_stat`,
+    // `vst_dev` is at 0 and `vst_ino` at 8.
+    const PATH_OFFSET: usize = 176;
+    const DEV_OFFSET: usize = 24;
+    const INO_OFFSET: usize = 32;
+    const FDINFO_BUFFER: usize = 2048;
+
+    pub fn validate_paths(paths: &[String]) -> Result<(), PathValidationError> {
+        if paths.is_empty()
+            || paths.len() > 32
+            || paths.iter().map(String::len).sum::<usize>() > MAX_PATH_BYTES
+        {
+            return Err(PathValidationError::TooManyPaths);
+        }
+        for path in paths {
+            if !path.starts_with('/')
+                || path.chars().any(char::is_control)
+                || path.split('/').any(|part| part == "." || part == "..")
+            {
+                return Err(PathValidationError::LocalPathsOnly);
+            }
+        }
+        Ok(())
+    }
+
+    fn map_io(error: &std::io::Error) -> ActionError {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => ActionError::NotFound,
+            std::io::ErrorKind::PermissionDenied => ActionError::AccessDenied,
+            _ => ActionError::Failed,
+        }
+    }
+
+    struct Target {
+        canonical: PathBuf,
+        directory: bool,
+        dev: u64,
+        ino: u64,
+    }
+
+    fn targets(paths: &[String]) -> Result<Vec<Target>, ActionError> {
+        validate_paths(paths)?;
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let canonical = std::fs::canonicalize(path).map_err(|e| map_io(&e))?;
+            let metadata = std::fs::metadata(&canonical).map_err(|e| map_io(&e))?;
+            out.push(Target {
+                canonical,
+                directory: metadata.is_dir(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn all_pids() -> Option<Vec<u32>> {
+        let mut size = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+        if size <= 0 {
+            return None;
+        }
+        for _ in 0..4 {
+            let mut buf = vec![0u8; size as usize];
+            let n = unsafe {
+                libc::proc_listallpids(buf.as_mut_ptr().cast(), size)
+            };
+            if n < 0 {
+                // The roster grew between calls; ask for the new size.
+                size = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+                if size <= 0 {
+                    return None;
+                }
+                continue;
+            }
+            let pid_size = std::mem::size_of::<libc::pid_t>();
+            let mut pids = Vec::with_capacity((n as usize) / pid_size);
+            for chunk in buf[..(n as usize).min(buf.len())].chunks_exact(pid_size) {
+                let pid = libc::pid_t::from_ne_bytes(chunk.try_into().ok()?);
+                if pid > 0 {
+                    pids.push(pid as u32);
+                }
+            }
+            pids.sort_unstable();
+            pids.dedup();
+            return Some(pids);
+        }
+        None
+    }
+
+    enum FdList {
+        Listed(usize),
+        Denied,
+        TooLarge,
+    }
+
+    /// Lists `pid`'s descriptors into the raw `buf` (8-byte
+    /// `proc_fdinfo` entries: fd `i32`, then type `u32`), growing it up to
+    /// a cap. The kernel answers `PROC_PIDLISTFDS` per process; a process
+    /// we may not read (another user's) fails here and is skipped, never
+    /// fatal.
+    fn list_fds(pid: u32, buf: &mut Vec<u8>) -> FdList {
+        const ENTRY: usize = std::mem::size_of::<libc::proc_fdinfo>();
+        const MAX_BYTES: usize = ENTRY * (1 << 20);
+        loop {
+            let n = unsafe {
+                libc::proc_pidinfo(
+                    pid as libc::pid_t,
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as libc::c_int,
+                )
+            };
+            if n >= 0 {
+                return FdList::Listed((n as usize) / ENTRY);
+            }
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(libc::EPERM)
+                || errno == Some(libc::EACCES)
+                || errno == Some(libc::ESRCH)
+            {
+                return FdList::Denied;
+            }
+            if buf.len() >= MAX_BYTES {
+                return FdList::TooLarge;
+            }
+            buf.resize((buf.len() * 2).min(MAX_BYTES), 0);
+        }
+    }
+
+    fn process_name(pid: u32) -> String {
+        let pid = pid as libc::pid_t;
+        let mut buf = vec![0u8; 1024];
+        let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        if n > 0 {
+            buf.truncate((n as usize).min(buf.len()));
+            let name = String::from_utf8_lossy(&buf).trim_end_matches('\0').to_owned();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+        let mut path = vec![0u8; 4096];
+        let n = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
+        if n > 0 {
+            path.truncate((n as usize).min(path.len()));
+            let path = String::from_utf8_lossy(&path);
+            return path.rsplit('/').next().unwrap_or_default().to_owned();
+        }
+        String::new()
+    }
+
+    fn identity(
+        pid: u32,
+        cache: &mut HashMap<u32, (ProcessBirthMs, String)>,
+    ) -> (ProcessBirthMs, String) {
+        cache
+            .entry(pid)
+            .or_insert_with(|| {
+                // Birth stays unknown (PENDING) when the kernel will not
+                // tell us, e.g. for another user's process.
+                let birth = crate::actions::process_birth_ms(pid)
+                    .unwrap_or(ProcessBirthMs::PENDING);
+                (birth, process_name(pid))
+            })
+            .clone()
+    }
+
+    /// The cursor after every handle of `pid`: resuming after it skips the process.
+    fn whole_process(pid: u32) -> Cursor {
+        Cursor {
+            pid,
+            handle: u64::MAX,
+        }
+    }
+
+    // ponytail: unlike the Windows scan this never duplicates or closes a
+    // foreign handle; `proc_pidfdinfo` only reads kernel fd metadata, so
+    // the caller's own descriptors are reported too. It can still do heavy
+    // syscall work over hundreds of pids, so it keeps the Windows budget
+    // (12 s / `MAX_HANDLES`) and reports a cursor before every potentially
+    // slow call. The host calls it off-thread, on demand.
+    pub fn scan(
+        paths: &[String],
+        after: Option<Cursor>,
+        mut emit: impl FnMut(ScanEvent) -> bool,
+    ) -> Result<(), ActionError> {
+        let start = Instant::now();
+        let targets = targets(paths)?;
+        let pids = all_pids().ok_or(ActionError::Failed)?;
+        let mut summary = HandleSummary {
+            available: true,
+            ..Default::default()
+        };
+        let mut identities: HashMap<u32, (ProcessBirthMs, String)> = HashMap::new();
+        let mut hit_pids: HashSet<u32> = HashSet::new();
+        let mut fd_buf: Vec<u8> = vec![0u8; 8192 * std::mem::size_of::<libc::proc_fdinfo>()];
+        let mut info_buf = vec![0u8; FDINFO_BUFFER];
+        let over_budget = |summary: &HandleSummary| {
+            start.elapsed() > Duration::from_secs(12)
+                || summary.checked + summary.skipped >= MAX_HANDLES
+        };
+
+        'pids: for pid in pids {
+            if let Some(after) = after {
+                if pid < after.pid || (pid == after.pid && after.handle == u64::MAX) {
+                    continue;
+                }
+            }
+            if over_budget(&summary) {
+                summary.truncated = true;
+                break;
+            }
+            if !emit(ScanEvent::Progress {
+                cursor: whole_process(pid),
+                checked: summary.checked,
+                denied: summary.denied_processes,
+                skipped: summary.skipped,
+            }) {
+                return Ok(());
+            }
+            let count = match list_fds(pid, &mut fd_buf) {
+                FdList::Listed(count) => count,
+                FdList::TooLarge => {
+                    summary.truncated = true;
+                    continue;
+                }
+                FdList::Denied => {
+                    summary.denied_processes += 1;
+                    continue;
+                }
+            };
+            // Snapshot the vnode descriptors first; `fd_buf` is reused for
+            // the next pid while we emit below. Entries are 8 bytes:
+            // `proc_fd` (`i32`) then `proc_fdtype` (`u32`).
+            let entry = std::mem::size_of::<libc::proc_fdinfo>();
+            let vnode_fds: Vec<i32> = fd_buf[..count * entry]
+                .chunks_exact(entry)
+                .filter_map(|slot| {
+                    let fd = i32::from_ne_bytes(slot[..4].try_into().ok()?);
+                    let fdtype = u32::from_ne_bytes(slot[4..8].try_into().ok()?);
+                    (fdtype == libc::PROX_FDTYPE_VNODE as u32 && fd >= 0).then_some(fd)
+                })
+                .collect();
+            for fd in vnode_fds {
+                if over_budget(&summary) {
+                    summary.truncated = true;
+                    break 'pids;
+                }
+                if let Some(after) = after {
+                    if pid == after.pid && (fd as u64) <= after.handle {
+                        continue;
+                    }
+                }
+                if !emit(ScanEvent::Progress {
+                    cursor: Cursor { pid, handle: fd as u64 },
+                    checked: summary.checked,
+                    denied: summary.denied_processes,
+                    skipped: summary.skipped,
+                }) {
+                    return Ok(());
+                }
+                let n = unsafe {
+                    libc::proc_pidfdinfo(
+                        pid as libc::pid_t,
+                        fd,
+                        PROC_PIDFDVNODEPATHINFO,
+                        info_buf.as_mut_ptr().cast(),
+                        info_buf.len() as libc::c_int,
+                    )
+                };
+                if n < (PATH_OFFSET + 1) as libc::c_int {
+                    summary.skipped += 1;
+                    continue;
+                }
+                let n = (n as usize).min(info_buf.len());
+                let path_bytes = &info_buf[PATH_OFFSET..n];
+                let end = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
+                let path = String::from_utf8_lossy(&path_bytes[..end]).into_owned();
+                summary.checked += 1;
+                let dev = u32::from_ne_bytes(
+                    info_buf[DEV_OFFSET..DEV_OFFSET + 4].try_into().unwrap(),
+                ) as u64;
+                let ino = u64::from_ne_bytes(
+                    info_buf[INO_OFFSET..INO_OFFSET + 8].try_into().unwrap(),
+                );
+                let path_buf = Path::new(&path);
+                let matched = targets.iter().any(|target| {
+                    if target.directory {
+                        path_buf.starts_with(&target.canonical)
+                    } else {
+                        path_buf == target.canonical
+                            || (dev, ino) == (target.dev, target.ino)
+                    }
+                });
+                if !matched {
+                    continue;
+                }
+                if !hit_pids.contains(&pid) && hit_pids.len() >= MAX_LOCKERS {
+                    summary.truncated = true;
+                    break 'pids;
+                }
+                hit_pids.insert(pid);
+                let (create_time, name) = identity(pid, &mut identities);
+                if !emit(ScanEvent::Found(HandleLocker {
+                    pid,
+                    create_time,
+                    name: name.chars().take(256).collect(),
+                    path: path.chars().take(1024).collect(),
+                    count: 1,
+                })) {
+                    return Ok(());
+                }
+            }
+        }
+        emit(ScanEvent::Done(summary));
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use native::{scan, validate_paths};
+
+#[cfg(target_os = "linux")]
+mod native {
+    use std::collections::{HashMap, HashSet};
+    use std::os::unix::fs::MetadataExt;
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use super::{
+        Cursor, HandleLocker, HandleSummary, MAX_HANDLES, MAX_LOCKERS, MAX_PATH_BYTES,
+        PathValidationError, ScanEvent,
+    };
+    use crate::error::ActionError;
+    use crate::identity::ProcessBirthMs;
+
+    pub fn validate_paths(paths: &[String]) -> Result<(), PathValidationError> {
+        if paths.is_empty()
+            || paths.len() > 32
+            || paths.iter().map(String::len).sum::<usize>() > MAX_PATH_BYTES
+        {
+            return Err(PathValidationError::TooManyPaths);
+        }
+        for path in paths {
+            if !path.starts_with('/')
+                || path.chars().any(char::is_control)
+                || path.split('/').any(|part| part == "." || part == "..")
+            {
+                return Err(PathValidationError::LocalPathsOnly);
+            }
+        }
+        Ok(())
+    }
+
+    fn map_io(error: &std::io::Error) -> ActionError {
+        match error.kind() {
+            std::io::ErrorKind::NotFound => ActionError::NotFound,
+            std::io::ErrorKind::PermissionDenied => ActionError::AccessDenied,
+            _ => ActionError::Failed,
+        }
+    }
+
+    struct Target {
+        canonical: PathBuf,
+        directory: bool,
+        dev: u64,
+        ino: u64,
+    }
+
+    fn targets(paths: &[String]) -> Result<Vec<Target>, ActionError> {
+        validate_paths(paths)?;
+        let mut out = Vec::with_capacity(paths.len());
+        for path in paths {
+            let canonical = std::fs::canonicalize(path).map_err(|e| map_io(&e))?;
+            let metadata = std::fs::metadata(&canonical).map_err(|e| map_io(&e))?;
+            out.push(Target {
+                canonical,
+                directory: metadata.is_dir(),
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn all_pids() -> Vec<u32> {
+        let mut out: Vec<u32> = Vec::new();
+        if let Ok(read) = std::fs::read_dir("/proc") {
+            for entry in read.flatten() {
+                if let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() {
+                    out.push(pid);
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    fn process_name(pid: u32) -> String {
+        if let Ok(target) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+            let text = target.to_string_lossy();
+            let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
+            let base = text.rsplit('/').next().unwrap_or_default();
+            if !base.is_empty() {
+                return base.to_owned();
+            }
+        }
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|text| crate::collector::linux::parse_stat(&text))
+            .map(|stat| stat.comm)
+            .unwrap_or_default()
+    }
+
+    fn identity(
+        pid: u32,
+        cache: &mut HashMap<u32, (ProcessBirthMs, String)>,
+    ) -> (ProcessBirthMs, String) {
+        cache
+            .entry(pid)
+            .or_insert_with(|| {
+                // Birth stays unknown (PENDING) only when `/proc`
+                // will not tell us (the process exited mid-scan).
+                let birth = crate::actions::process_birth_ms(pid)
+                    .unwrap_or(ProcessBirthMs::PENDING);
+                (birth, process_name(pid))
+            })
+            .clone()
+    }
+
+    /// The cursor after every handle of `pid`: resuming after it
+    /// skips the process.
+    fn whole_process(pid: u32) -> Cursor {
+        Cursor {
+            pid,
+            handle: u64::MAX,
+        }
+    }
+
+    // ponytail: unlike the Windows scan this never duplicates or
+    // closes a foreign handle; reading `/proc/<pid>/fd` symlinks
+    // only reads kernel metadata, so the caller's own descriptors
+    // are reported too. It can still do heavy work over hundreds of
+    // pids, so it keeps the Windows budget (12 s / `MAX_HANDLES`)
+    // and reports a cursor before every potentially slow call. The
+    // host calls it off-thread, on demand.
+    pub fn scan(
+        paths: &[String],
+        after: Option<Cursor>,
+        mut emit: impl FnMut(ScanEvent) -> bool,
+    ) -> Result<(), ActionError> {
+        let start = Instant::now();
+        let targets = targets(paths)?;
+        let pids = all_pids();
+        let mut summary = HandleSummary {
+            available: true,
+            ..Default::default()
+        };
+        let mut identities: HashMap<u32, (ProcessBirthMs, String)> = HashMap::new();
+        let mut hit_pids: HashSet<u32> = HashSet::new();
+        let over_budget = |summary: &HandleSummary| {
+            start.elapsed() > Duration::from_secs(12)
+                || summary.checked + summary.skipped >= MAX_HANDLES
+        };
+
+        'pids: for pid in pids {
+            if let Some(after) = after
+                && (pid < after.pid || (pid == after.pid && after.handle == u64::MAX))
+            {
+                continue;
+            }
+            if over_budget(&summary) {
+                summary.truncated = true;
+                break;
+            }
+            if !emit(ScanEvent::Progress {
+                cursor: whole_process(pid),
+                checked: summary.checked,
+                denied: summary.denied_processes,
+                skipped: summary.skipped,
+            }) {
+                return Ok(());
+            }
+            // A process we may not read (another user's) fails the
+            // fd listing and is counted denied, never fatal.
+            let fds = match std::fs::read_dir(format!("/proc/{pid}/fd")) {
+                Ok(read) => read,
+                Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                    summary.denied_processes += 1;
+                    continue;
+                }
+                Err(_) => continue,
+            };
+            let mut entries: Vec<(u64, PathBuf)> = Vec::new();
+            for entry in fds.flatten() {
+                if let Ok(fd) = entry.file_name().to_string_lossy().parse::<u64>() {
+                    entries.push((fd, entry.path()));
+                }
+            }
+            entries.sort_by_key(|(fd, _)| *fd);
+            for (fd, link) in entries {
+                if over_budget(&summary) {
+                    summary.truncated = true;
+                    break 'pids;
+                }
+                if let Some(after) = after
+                    && pid == after.pid
+                    && fd <= after.handle
+                {
+                    continue;
+                }
+                if !emit(ScanEvent::Progress {
+                    cursor: Cursor { pid, handle: fd },
+                    checked: summary.checked,
+                    denied: summary.denied_processes,
+                    skipped: summary.skipped,
+                }) {
+                    return Ok(());
+                }
+                let Ok(target) = std::fs::read_link(&link) else {
+                    // The descriptor closed between listing and
+                    // reading (or the pid exited): skipped.
+                    summary.skipped += 1;
+                    continue;
+                };
+                let raw = target.to_string_lossy().into_owned();
+                let text = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+                let path_buf = Path::new(text);
+                summary.checked += 1;
+                // The fd symlink states the path as opened; a target
+                // reached through a symlinked directory names the
+                // canonical file by (dev, ino) instead.
+                let matched = targets.iter().any(|target| {
+                    if target.directory {
+                        path_buf.starts_with(&target.canonical)
+                    } else if path_buf == target.canonical.as_path() {
+                        true
+                    } else {
+                        std::fs::metadata(path_buf).is_ok_and(|meta| {
+                            meta.dev() == target.dev && meta.ino() == target.ino
+                        })
+                    }
+                });
+                if !matched {
+                    continue;
+                }
+                if !hit_pids.contains(&pid) && hit_pids.len() >= MAX_LOCKERS {
+                    summary.truncated = true;
+                    break 'pids;
+                }
+                hit_pids.insert(pid);
+                let (create_time, name) = identity(pid, &mut identities);
+                if !emit(ScanEvent::Found(HandleLocker {
+                    pid,
+                    create_time,
+                    name: name.chars().take(256).collect(),
+                    path: text.chars().take(1024).collect(),
+                    count: 1,
+                })) {
+                    return Ok(());
+                }
+            }
+        }
+        emit(ScanEvent::Done(summary));
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use native::{scan, validate_paths};
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::validate_paths;
+
+    #[test]
+    fn accepts_absolute_local_paths_only() {
+        assert!(validate_paths(&["/tmp/file.txt".into()]).is_ok());
+        assert!(validate_paths(&["relative/file.txt".into()]).is_err());
+        assert!(validate_paths(&["/tmp/../etc/hosts".into()]).is_err());
+        assert!(validate_paths(&["/tmp/./file".into()]).is_err());
+        assert!(validate_paths(&["https://example.invalid/x".into()]).is_err());
+        assert!(validate_paths(&[]).is_err());
+    }
+}
+
 #[cfg(test)]
 #[cfg(windows)]
 mod tests {

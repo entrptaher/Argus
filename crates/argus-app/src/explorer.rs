@@ -68,7 +68,19 @@ impl RestartError {
     }
 }
 
-#[cfg(not(windows))]
+/// macOS has no Explorer; `/usr/bin/open <folder>` is the system way
+/// to open a folder, and callers that spawn it get that program here.
+#[cfg(target_os = "macos")]
+pub fn system_explorer() -> Result<String, RestartError> {
+    Ok("/usr/bin/open".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+pub fn system_explorer() -> Result<String, RestartError> {
+    Ok("/usr/bin/xdg-open".to_owned())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn system_explorer() -> Result<String, RestartError> {
     Err(RestartError::unsupported())
 }
@@ -78,10 +90,33 @@ pub fn current() -> Option<Identity> {
     None
 }
 
-/// No process is the Windows desktop shell here, so none is held back by
-/// this check; ending one is refused where it would be carried out
-/// (`commands::terminate`).
-#[cfg(not(windows))]
+/// Ending the desktop shell or window system takes the session with
+/// it; refuse those image names here the way Windows refuses Explorer.
+#[cfg(unix)]
+pub fn check_termination(pid: u32) -> Result<(), argus_core::actions::ActionError> {
+    const PROTECTED: &[&str] = &[
+        "Finder",
+        "Dock",
+        "loginwindow",
+        "WindowServer",
+        "plasmashell",
+        "gnome-shell",
+        "kwin_x11",
+        "kwin_wayland",
+        "Xorg",
+        "Xwayland",
+        "systemd",
+    ];
+    if pid > 1
+        && let Some(path) = argus_core::details::image_path_of(pid)
+        && PROTECTED.contains(&path.rsplit('/').next().unwrap_or_default())
+    {
+        return Err(argus_core::actions::ActionError::DesktopShell);
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn check_termination(_pid: u32) -> Result<(), argus_core::actions::ActionError> {
     Ok(())
 }

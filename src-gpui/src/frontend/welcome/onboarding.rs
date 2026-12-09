@@ -6,8 +6,16 @@ use crate::settings::{
     DesktopMonitorPatch, TaskbarMonitorPatch, Theme, TrayIcon, UpdateChannel, UpdateRoute,
 };
 use crate::updater::UpdatePhase;
+#[cfg(windows)]
 use argus_service::ServiceState;
+#[cfg(not(windows))]
+use crate::service::ServiceState;
+#[cfg(windows)]
 use argus_service::taskmgr::TaskmgrState;
+#[cfg(not(windows))]
+use crate::service::taskmgr::TaskmgrState;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 use gpui_kit::component::dialog::Dialog;
 use widgets::{ButtonExt, ToastKind, Tone};
 
@@ -683,51 +691,55 @@ impl Desktop {
                     },
                     cx,
                 );
+                // The tray icon, taskbar and desktop monitors are Windows
+                // parts; on macOS this step keeps only its closing note.
                 body = body
                     .child(self.onboarding_heading("ComponentsIcon", "components"))
-                    .child(self.onboarding_row(
-                        label("components.tray.icon.title"),
-                        Some(label("onboarding.components.trayHint")),
-                        tray,
-                    ))
-                    .child(self.onboarding_row(
-                        label("components.taskbar.title"),
-                        Some(label("onboarding.components.taskbarHint")),
-                        self.setting_toggle(
-                            "onboarding-taskbarMonitor",
-                            "components.taskbar.title",
-                            settings.taskbar_monitor.enabled,
-                            |enabled| {
-                                crate::app_command::AppCommand::SetTaskbarMonitor(
-                                    TaskbarMonitorPatch {
-                                        enabled: Some(enabled),
-                                        ..Default::default()
-                                    },
-                                )
-                            },
-                            window,
-                            cx,
-                        ),
-                    ))
-                    .child(self.onboarding_row(
-                        label("components.desktop.title"),
-                        Some(label("onboarding.components.desktopHint")),
-                        self.setting_toggle(
-                            "onboarding-desktopMonitor",
-                            "components.desktop.title",
-                            settings.desktop_monitor.enabled,
-                            |enabled| {
-                                crate::app_command::AppCommand::SetDesktopMonitor(
-                                    DesktopMonitorPatch {
-                                        enabled: Some(enabled),
-                                        ..Default::default()
-                                    },
-                                )
-                            },
-                            window,
-                            cx,
-                        ),
-                    ))
+                    .when(!cfg!(target_os = "macos"), |d| {
+                        d.child(self.onboarding_row(
+                            label("components.tray.icon.title"),
+                            Some(label("onboarding.components.trayHint")),
+                            tray,
+                        ))
+                        .child(self.onboarding_row(
+                            label("components.taskbar.title"),
+                            Some(label("onboarding.components.taskbarHint")),
+                            self.setting_toggle(
+                                "onboarding-taskbarMonitor",
+                                "components.taskbar.title",
+                                settings.taskbar_monitor.enabled,
+                                |enabled| {
+                                    crate::app_command::AppCommand::SetTaskbarMonitor(
+                                        TaskbarMonitorPatch {
+                                            enabled: Some(enabled),
+                                            ..Default::default()
+                                        },
+                                    )
+                                },
+                                window,
+                                cx,
+                            ),
+                        ))
+                        .child(self.onboarding_row(
+                            label("components.desktop.title"),
+                            Some(label("onboarding.components.desktopHint")),
+                            self.setting_toggle(
+                                "onboarding-desktopMonitor",
+                                "components.desktop.title",
+                                settings.desktop_monitor.enabled,
+                                |enabled| {
+                                    crate::app_command::AppCommand::SetDesktopMonitor(
+                                        DesktopMonitorPatch {
+                                            enabled: Some(enabled),
+                                            ..Default::default()
+                                        },
+                                    )
+                                },
+                                window,
+                                cx,
+                            ),
+                        ))
+                    })
                     .child(self.onboarding_note(label("onboarding.components.more"), false));
             }
             "update" => {
@@ -859,6 +871,9 @@ impl Desktop {
                     | ServiceState::DeletePending
                     | ServiceState::Unavailable => None,
                 });
+                // Installing the service is a Windows part; the step keeps
+                // its state row on macOS.
+                let action = if cfg!(target_os = "macos") { None } else { action };
                 let state = if busy {
                     label("settings.privilege.state.busy")
                 } else if checking {
@@ -1038,7 +1053,7 @@ impl Desktop {
                 } else {
                     detail.unwrap_or_else(|| label("settings.taskManager.retry"))
                 };
-                let control = (ready && can_enable).then(|| {
+                let control = (ready && can_enable && !cfg!(target_os = "macos")).then(|| {
                     self.btn(
                         "onboarding-taskmgr",
                         label("settings.taskManager.enable"),
@@ -1068,11 +1083,12 @@ impl Desktop {
             }
             _ => {
                 // Ctrl+1 to Ctrl+N, one digit per page.
+                let secondary = super::super::layout::secondary_name();
                 let ctrl_digits = div()
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .child(self.keycaps(&["Ctrl".into(), "1".into()], false, 0.))
+                    .child(self.keycaps(&[secondary.into(), "1".into()], false, 0.))
                     .child("–")
                     .child(self.keycaps(&[Page::ALL.len().to_string()], false, 0.))
                     .into_any_element();
@@ -1089,8 +1105,8 @@ impl Desktop {
                             ),
                             vec![
                                 ('\u{1}', ctrl_digits),
-                                ('\u{2}', keys(["Ctrl", "Tab"])),
-                                ('\u{3}', keys(["Ctrl", "F"])),
+                                ('\u{2}', keys([secondary, "Tab"])),
+                                ('\u{3}', keys([secondary, "F"])),
                             ],
                         ),
                         label("onboarding.tips.menu").into_any_element(),

@@ -228,10 +228,17 @@ pub(super) fn readings(catalog: &mut Catalog, s: &Snapshot, groups: RecordGroups
     for (key, value) in [
         ("memUsed", Some(sys.mem_used)),
         ("memTotal", Some(sys.mem_total)),
-        ("commitUsed", Some(sys.commit_used)),
-        ("commitLimit", Some(sys.commit_limit)),
         ("memCached", Some(sys.cached)),
         ("memCompressed", sys.memory_compression.map(|c| c.resident)),
+    ] {
+        set(key, "bytes", "memory", "", None, value.map(|v| v as f64));
+    }
+    // macOS reports none of the commit or kernel-pool totals: omit
+    // those channels instead of recording a fabricated Some(0).
+    #[cfg(not(target_os = "macos"))]
+    for (key, value) in [
+        ("commitUsed", Some(sys.commit_used)),
+        ("commitLimit", Some(sys.commit_limit)),
         ("pagedPool", Some(sys.kernel_paged)),
         ("nonpagedPool", Some(sys.kernel_nonpaged)),
     ] {
@@ -240,10 +247,19 @@ pub(super) fn readings(catalog: &mut Catalog, s: &Snapshot, groups: RecordGroups
     for (key, v) in [
         ("processes", sys.process_count),
         ("threads", sys.thread_count),
-        ("handles", sys.handle_count),
     ] {
         set(key, "count", "system", "", None, Some(v.into()));
     }
+    // The system handle count has no macOS source either.
+    #[cfg(not(target_os = "macos"))]
+    set(
+        "handles",
+        "count",
+        "system",
+        "",
+        None,
+        Some(f64::from(sys.handle_count)),
+    );
     let mut dr = (!hw.disks.is_empty()).then_some(0.);
     let mut dw = dr;
     for d in &hw.disks {

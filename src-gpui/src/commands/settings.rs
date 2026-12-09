@@ -2,7 +2,12 @@ use std::collections::HashMap;
 
 use argus_app::commands as app_commands;
 use argus_core::rules::{ProcessRule, RuleStats};
+#[cfg(windows)]
 use argus_service::ServiceStatus;
+#[cfg(not(windows))]
+use crate::service::ServiceStatus;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 use super::{HostShellPort, ServicePrivilegeRouter};
 use crate::AppState;

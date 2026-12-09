@@ -536,7 +536,9 @@
     "utilSource": {
       "windows": "Windows engines",
       "process": "Process engines",
-      "nvml": "NVIDIA GPU core"
+      "nvml": "NVIDIA GPU core",
+      "macos": "IOKit engines",
+      "linux": "Linux engines"
     },
     "engineUtilization": "Engine utilization",
     "dedicatedMemory": "Dedicated GPU memory",

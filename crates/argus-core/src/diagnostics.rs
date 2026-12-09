@@ -154,7 +154,9 @@ pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
 /// The folder of an account's profile, usually the account's name, reads
 /// `<user>`.
 pub fn path(value: &Path) -> String {
-    let own = std::env::var_os("USERPROFILE").map(std::path::PathBuf::from);
+    let own = std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(std::path::PathBuf::from);
     let value = without_account(value, own.as_deref());
     let value = value.to_string_lossy();
     let mut bounded: String = value.chars().take(2048).collect();
@@ -168,55 +170,56 @@ pub fn path(value: &Path) -> String {
 /// under `Users` on a drive or share but the shared ones, and `own` (this
 /// account's profile, which can have been moved elsewhere) wherever it is.
 pub fn without_account<'a>(value: &'a Path, own: Option<&Path>) -> Cow<'a, Path> {
-    use std::path::{Component, PathBuf};
+    use std::path::PathBuf;
     const SHARED: [&str; 4] = ["Public", "Default", "Default User", "All Users"];
-    let parts: Vec<Component> = value.components().collect();
-    let under_users = match parts.as_slice() {
-        [
-            Component::Prefix(_),
-            Component::RootDir,
-            Component::Normal(users),
-            Component::Normal(name),
-            ..,
-        ] => {
-            users.eq_ignore_ascii_case("Users")
-                && !SHARED
-                    .iter()
-                    .any(|shared| name.eq_ignore_ascii_case(shared))
-        }
-        _ => false,
+    // Segment splitting, not `Path::components`, so a Windows path redacts
+    // the same way on every host: this text also lands in logs and tests
+    // that name paths from another platform.
+    let text = value.to_string_lossy();
+    let separator = if text.contains('\\') { '\\' } else { '/' };
+    let segments: Vec<&str> = text.split(['\\', '/']).collect();
+    let rooted = text.starts_with(['\\', '/'])
+        || segments
+            .first()
+            .is_some_and(|first| first.len() == 2 && first.ends_with(':'));
+    let under_users = if rooted {
+        segments.windows(2).position(|pair| {
+            pair[0].eq_ignore_ascii_case("Users")
+                && !SHARED.iter().any(|shared| pair[1].eq_ignore_ascii_case(shared))
+        })
+    } else {
+        None
     };
     // The system profile (a service's) names no person.
-    let own = own
-        .map(|own| own.components().collect::<Vec<_>>())
-        .filter(|own| {
-            own.len() >= 3
-                && !own
+    let own_segments: Option<Vec<String>> = own
+        .map(|own| {
+            own.to_string_lossy()
+                .split(['\\', '/'])
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|segments| {
+            segments.iter().filter(|segment| !segment.is_empty()).count() >= 2
+                && !segments
                     .iter()
-                    .any(|part| part.as_os_str().eq_ignore_ascii_case("system32"))
+                    .any(|segment| segment.eq_ignore_ascii_case("system32"))
         });
-    let at = if under_users {
-        3
-    } else if let Some(own) = own.filter(|own| {
-        parts.len() >= own.len()
+    let at = if let Some(users) = under_users {
+        users + 1
+    } else if let Some(own) = own_segments.filter(|own| {
+        segments.len() >= own.len()
             && own
                 .iter()
-                .zip(&parts)
-                .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
+                .zip(&segments)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }) {
         own.len() - 1
     } else {
         return Cow::Borrowed(value);
     };
-    let mut redacted = PathBuf::new();
-    for (index, part) in parts.iter().enumerate() {
-        redacted.push(if index == at {
-            std::ffi::OsStr::new("<user>")
-        } else {
-            part.as_os_str()
-        });
-    }
-    Cow::Owned(redacted)
+    let mut redacted: Vec<&str> = segments.clone();
+    redacted[at] = "<user>";
+    Cow::Owned(PathBuf::from(redacted.join(&separator.to_string())))
 }
 
 #[track_caller]
@@ -645,7 +648,10 @@ mod tests {
             assert!(output.contains(&format!("0x{value:08x}")));
             assert!(output.contains(&format!("code={value}")));
         }
+        #[cfg(windows)]
         assert!(io(&std::io::Error::from_raw_os_error(5)).contains("PermissionDenied"));
+        #[cfg(not(windows))]
+        assert!(io(&std::io::Error::from_raw_os_error(13)).contains("PermissionDenied"));
         assert!(
             !error_chain(&std::io::Error::other("C:/private --token secret")).contains("secret")
         );

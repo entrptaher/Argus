@@ -2,7 +2,9 @@
 
 #[cfg(windows)]
 use std::collections::HashMap;
-#[cfg(windows)]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::collections::HashSet;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -23,8 +25,9 @@ use windows::Win32::System::Threading::{
     WaitForSingleObject,
 };
 
+use crate::identity::{BirthTime, ProcessBirthMs, UnixBirthMs};
 #[cfg(windows)]
-use crate::identity::{BirthTime, NtBirthTicks, ProcessBirthMs, UnixBirthMs};
+use crate::identity::NtBirthTicks;
 #[cfg(windows)]
 use crate::process::{io_priority, list_lineage, memory_priority};
 #[cfg(windows)]
@@ -33,15 +36,15 @@ use crate::util::{OwnedHandle, filetime_ticks};
 pub use crate::error::ActionError;
 pub use crate::process::{IoPriority, MemoryPriority};
 
-/// Identity verification policy when opening a process handle.
-#[cfg(windows)]
+/// Identity verification policy when opening a process handle. Shared by
+/// the Windows handle path and the macOS pid path: both verify the pid's
+/// birth time before acting, so a reused pid is never touched.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum InstancePolicy {
     Verified(UnixBirthMs),
     KernelBoot,
 }
 
-#[cfg(windows)]
 impl InstancePolicy {
     pub(crate) fn from_birth(birth: ProcessBirthMs) -> Result<Self, ActionError> {
         match birth.birth() {
@@ -164,7 +167,6 @@ pub(crate) fn criticality(handle: &OwnedHandle) -> Result<bool, ActionError> {
     Ok(critical.as_bool())
 }
 
-#[cfg(windows)]
 fn permit_termination(critical: Result<bool, ActionError>, allow: bool) -> Result<(), ActionError> {
     match critical? {
         true if !allow => Err(ActionError::Critical),
@@ -208,6 +210,41 @@ impl Priority {
         ]
         .into_iter()
         .find(|p| p.class().0 == class)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Priority {
+    // ponytail: Windows classes are coarse bands; nice has no bands, so each
+    // class maps to one nice value (lower = more CPU). Negative nice needs
+    // privilege, so AboveNormal and up fail with AccessDenied unprivileged
+    // instead of the quiet clamp Windows applies to Realtime. Ceiling: map
+    // by thresholds only if a caller ever needs the exact dialled value back.
+    fn nice(self) -> libc::c_int {
+        match self {
+            Priority::Idle => 19,
+            Priority::BelowNormal => 10,
+            Priority::Normal => 0,
+            Priority::AboveNormal => -5,
+            Priority::High => -10,
+            Priority::Realtime => -20,
+        }
+    }
+
+    fn from_nice(nice: libc::c_int) -> Self {
+        if nice <= -16 {
+            Priority::Realtime
+        } else if nice <= -8 {
+            Priority::High
+        } else if nice < 0 {
+            Priority::AboveNormal
+        } else if nice == 0 {
+            Priority::Normal
+        } else if nice <= 14 {
+            Priority::BelowNormal
+        } else {
+            Priority::Idle
+        }
     }
 }
 
@@ -328,12 +365,19 @@ const SETTLE: Duration = Duration::from_millis(250);
 /// Argus's window included, stops updating) and Argus's own privileged
 /// service (`argus-service.exe`, or `argus-service-<pid>-<stamp>.exe` as
 /// Argus 0.5 and earlier named it), which every Argus waits on.
-#[cfg(windows)]
 pub(crate) fn essential_image(name: &str) -> bool {
     let name = name.to_lowercase();
+    #[cfg(target_os = "macos")]
+    let macos_essential = name == "launchd"
+        || name == "windowserver"
+        || name == "kernel_task"
+        || name.starts_with("argus-service");
+    #[cfg(not(target_os = "macos"))]
+    let macos_essential = false;
     name == "dwm.exe"
         || name == "argus-service.exe"
         || (name.starts_with("argus-service-") && name.ends_with(".exe"))
+        || macos_essential
 }
 
 /// The file name of the process's image, from a handle with limited query rights.
@@ -493,6 +537,446 @@ pub fn set_suspended(
     }
 }
 
+// ---------------------------------------------------------------------------
+// macOS process actions.
+//
+// Same contract as the Windows path above: every operation first verifies
+// the pid + birth instance (`InstancePolicy` against `PROC_PIDTBSDINFO`),
+// then the essential-process guards run, and only then is a signal or
+// setpriority issued. `libc` is already a macOS dependency of this crate.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "macos")]
+fn macos_last_errno() -> libc::c_int {
+    unsafe { *libc::__error() }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_clear_errno() {
+    unsafe { *libc::__error() = 0 };
+}
+
+#[cfg(target_os = "macos")]
+fn macos_from_errno(errno: libc::c_int) -> ActionError {
+    // ponytail: `ActionError::Os` carries an HRESULT-shaped code on Windows;
+    // a raw errno there would be misread as a Win32 code at the host
+    // boundary. Map the errnos callers can act on and fail the rest plainly.
+    match errno {
+        libc::EPERM | libc::EACCES => ActionError::AccessDenied,
+        libc::ESRCH => ActionError::NotFound,
+        _ => ActionError::Failed,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let pid = libc::pid_t::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast(),
+            size_of::<libc::proc_bsdinfo>() as libc::c_int,
+        )
+    };
+    // Requiring the returned pid to match guards a pid reused mid-call.
+    (n == size_of::<libc::proc_bsdinfo>() as libc::c_int && info.pbi_pid == pid as u32).then_some(info)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_birth_ms(info: &libc::proc_bsdinfo) -> Option<ProcessBirthMs> {
+    let sec = i64::try_from(info.pbi_start_tvsec).ok()?;
+    let usec = i64::try_from(info.pbi_start_tvusec).ok()?;
+    let ms = sec.checked_mul(1000)?.checked_add(usec / 1000)?;
+    Some(ProcessBirthMs::from_raw(ms))
+}
+
+/// The birth time (Unix ms) of the process instance currently carrying
+/// `pid`, from `PROC_PIDTBSDINFO`. This is the macOS counterpart of the
+/// `GetProcessTimes` read the Windows verify path uses.
+#[cfg(target_os = "macos")]
+pub fn process_birth_ms(pid: u32) -> Result<ProcessBirthMs, ActionError> {
+    macos_bsd_info(pid)
+        .and_then(|info| macos_birth_ms(&info))
+        .ok_or(ActionError::NotFound)
+}
+
+/// Verifies that `pid` still carries the instance `policy` names and returns
+/// its birth time. The macOS counterpart of `open_with_policy`'s
+/// `GetProcessTimes` check; there is no handle to hold, so callers must
+/// re-verify immediately before acting.
+#[cfg(target_os = "macos")]
+pub(crate) fn verify_instance(
+    pid: u32,
+    policy: InstancePolicy,
+) -> Result<ProcessBirthMs, ActionError> {
+    let actual = process_birth_ms(pid)?;
+    if policy.matches(actual) {
+        Ok(actual)
+    } else {
+        Err(ActionError::NotFound)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_refuse_system_or_self(pid: u32) -> Result<(), ActionError> {
+    // pid 0 (kernel_task) and pid 1 (launchd) have no recoverable stall, and
+    // acting on Argus itself is refused on Windows too.
+    if pid == 0 || pid == 1 || pid == std::process::id() {
+        Err(ActionError::Refused)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_signal(pid: u32, signal: libc::c_int) -> Result<(), ActionError> {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let errno = macos_last_errno();
+        crate::diagnostics::warn(
+            "process action signal",
+            format!("errno={errno}; pid={pid}; signal={signal}"),
+        );
+        Err(macos_from_errno(errno))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_get_nice(pid: u32) -> Result<libc::c_int, ActionError> {
+    macos_clear_errno();
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+    // -1 is a valid nice value; only an error when errno was set.
+    if nice == -1 && macos_last_errno() != 0 {
+        Err(macos_from_errno(macos_last_errno()))
+    } else {
+        Ok(nice)
+    }
+}
+
+/// Privileged `setpriority` route: asks the Phase A helper (as root) to
+/// set `nice` for `pid` and reports whether that succeeded. Installed by
+/// the host when the helper answers; unset keeps the direct syscall,
+/// which a standard user can only use to lower its own priorities.
+#[cfg(target_os = "macos")]
+pub type PrivilegeSetpriorityFn = fn(u32, i64) -> bool;
+
+/// The privileged setpriority hook; see [`PrivilegeSetpriorityFn`].
+#[cfg(target_os = "macos")]
+pub static PRIVILEGE_SETPRIORITY: std::sync::OnceLock<PrivilegeSetpriorityFn> =
+    std::sync::OnceLock::new();
+
+/// Installs the privileged setpriority hook. Only the first installation
+/// counts.
+#[cfg(target_os = "macos")]
+pub fn set_privilege_setpriority_hook(f: PrivilegeSetpriorityFn) {
+    let _ = PRIVILEGE_SETPRIORITY.set(f);
+}
+
+#[cfg(target_os = "macos")]
+fn macos_set_nice(pid: u32, nice: libc::c_int) -> Result<(), ActionError> {
+    // The helper first: it is the only route that can raise a priority
+    // (negative nice) or touch another user's process. A refusal falls
+    // through to the direct syscall, whose errno maps as before.
+    if let Some(f) = PRIVILEGE_SETPRIORITY.get().copied()
+        && f(pid, i64::from(nice))
+    {
+        return Ok(());
+    }
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let errno = macos_last_errno();
+        crate::diagnostics::warn(
+            "process action setpriority",
+            format!("errno={errno}; pid={pid}; nice={nice}"),
+        );
+        Err(macos_from_errno(errno))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_image_name(pid: u32) -> Option<String> {
+    let mut buf = vec![0u8; 4096];
+    let n = unsafe {
+        libc::proc_pidpath(
+            pid as libc::pid_t,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+        )
+    };
+    if n <= 0 {
+        return None;
+    }
+    let bytes = &buf[..(n as usize).min(buf.len())];
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let path = String::from_utf8_lossy(&bytes[..end]);
+    Some(path.rsplit('/').next().unwrap_or_default().to_owned())
+}
+
+/// Whether the instance at `pid` is one whose stall or end cannot be undone
+/// from Argus. macOS has no `IsProcessCritical`; the pid 0/1 floor plus the
+/// `essential_image` names are the guard, and a process whose image cannot
+/// be read is `CriticalityUnknown`, never permitted (the Windows rule that a
+/// failed check never authorizes the operation).
+#[cfg(target_os = "macos")]
+fn macos_criticality(pid: u32) -> Result<bool, ActionError> {
+    if pid == 0 || pid == 1 {
+        return Ok(true);
+    }
+    match macos_image_name(pid) {
+        Some(name) => Ok(essential_image(&name)),
+        None => Err(ActionError::CriticalityUnknown),
+    }
+}
+
+/// Direct children of `pid`, from `proc_listchildpids`.
+///
+/// ponytail: the collector's sysctl roster (`collector::macos::roster`) is
+/// private to that module and this layer is not allowed to edit it, so the
+/// per-parent libproc listing is used instead of a second full-roster copy.
+/// Ceiling: switch to the shared roster if it is ever exposed `pub(crate)`.
+#[cfg(target_os = "macos")]
+fn macos_children(pid: u32) -> Vec<u32> {
+    let mut capacity = 256usize;
+    loop {
+        let mut buf = vec![0i32; capacity];
+        let rc = unsafe {
+            libc::proc_listchildpids(
+                pid as libc::pid_t,
+                buf.as_mut_ptr().cast(),
+                (capacity * size_of::<i32>()) as libc::c_int,
+            )
+        };
+        if rc < 0 {
+            return Vec::new();
+        }
+        // libproc reports the filled amount; taking at most `capacity`
+        // entries and re-verifying each pid by birth time in the caller
+        // keeps the count/bytes readings both safe (padding reads as pid 0).
+        let shown = (rc as usize).min(capacity);
+        if (rc as usize) < capacity || capacity >= 65_536 {
+            return buf[..shown]
+                .iter()
+                .filter(|&&p| p > 0)
+                .map(|&p| p as u32)
+                .collect();
+        }
+        capacity *= 2;
+    }
+}
+
+/// Terminates the process instance identified by `pid` + `create_time`.
+#[cfg(target_os = "macos")]
+pub fn terminate(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    allow_critical: bool,
+) -> Result<(), ActionError> {
+    macos_refuse_system_or_self(pid)?;
+    let policy = InstancePolicy::from_birth(create_time)?;
+    verify_instance(pid, policy)?;
+    permit_termination(macos_criticality(pid), allow_critical)?;
+    macos_signal(pid, libc::SIGKILL)
+}
+
+/// Ends the given instances and waits up to `wait` for them to be gone;
+/// returns how many were ended. Mirrors the Windows path (best-effort
+/// priority raise first), with birth re-reads instead of handle waits.
+#[cfg(target_os = "macos")]
+pub fn end_and_wait(targets: &[(u32, ProcessBirthMs)], wait: Duration) -> usize {
+    let mut pending: Vec<(u32, ProcessBirthMs)> = Vec::new();
+    for &(pid, create_time) in targets {
+        if macos_refuse_system_or_self(pid).is_err() {
+            continue;
+        }
+        let Ok(policy) = InstancePolicy::from_birth(create_time) else {
+            continue;
+        };
+        if verify_instance(pid, policy).is_err()
+            || permit_termination(macos_criticality(pid), false).is_err()
+        {
+            continue;
+        }
+        // Best effort, as on Windows: ending a starved process finishes
+        // faster once it holds the CPU. Needs privilege; failure is ignored.
+        let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, -10) };
+        if macos_signal(pid, libc::SIGKILL).is_ok() {
+            pending.push((pid, create_time));
+        }
+    }
+    let ended = pending.len();
+    let deadline = Instant::now() + wait;
+    while !pending.is_empty() && Instant::now() < deadline {
+        // Still the same instance when its birth still reads back equal;
+        // gone or pid reused both settle the wait.
+        pending.retain(|&(pid, create_time)| {
+            matches!(process_birth_ms(pid), Ok(actual) if actual == create_time)
+        });
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    ended
+}
+
+/// Sets the priority class of a process instance and returns the class it
+/// ended up with, read back through `getpriority`.
+#[cfg(target_os = "macos")]
+pub fn set_priority(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    priority: Priority,
+) -> Result<Priority, ActionError> {
+    let policy = InstancePolicy::from_birth(create_time)?;
+    verify_instance(pid, policy)?;
+    macos_set_nice(pid, priority.nice())?;
+    Ok(macos_get_nice(pid).map(Priority::from_nice).unwrap_or(priority))
+}
+
+/// ponytail: macOS exposes no per-process I/O priority knob to set (the
+/// scheduler-side `proc_policy` QoS classes are a different model with no
+/// mapping to the Windows hint levels). Return the structured unsupported
+/// error instead of simulating the unchanged hint. Upgrade path: map to
+/// `proc_policy` QoS if the model ever grows those classes.
+#[cfg(target_os = "macos")]
+pub fn set_io_priority(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    priority: IoPriority,
+) -> Result<IoPriority, ActionError> {
+    let _ = (pid, create_time);
+    if !priority.settable() {
+        return Err(ActionError::Refused);
+    }
+    Err(ActionError::UnsupportedPlatform)
+}
+
+/// ponytail: no macOS equivalent of the Windows memory priority (page
+/// residency trimming hint). Structured unsupported error, never a faked
+/// success. Upgrade path: none known short of a new model field.
+#[cfg(target_os = "macos")]
+pub fn set_memory_priority(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    priority: MemoryPriority,
+) -> Result<MemoryPriority, ActionError> {
+    let _ = (pid, create_time, priority);
+    Err(ActionError::UnsupportedPlatform)
+}
+
+/// ponytail: macOS has no EcoQoS/power-throttling equivalent to switch a
+/// process into. Return the structured unsupported error; never simulate the
+/// efficiency mode the Windows path applies. Upgrade path: `proc_policy`
+/// QoS utility class if the model ever wants best-effort throttling.
+#[cfg(target_os = "macos")]
+pub fn set_efficiency_mode(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    on: bool,
+) -> Result<(), ActionError> {
+    let _ = (pid, create_time, on);
+    Err(ActionError::UnsupportedPlatform)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_require_suspendable(pid: u32) -> Result<(), ActionError> {
+    if macos_criticality(pid)? {
+        return Err(ActionError::Critical);
+    }
+    Ok(())
+}
+
+/// Suspends or resumes a process instance with `SIGSTOP`/`SIGCONT`.
+///
+/// ponytail: signals are process-wide on macOS (no per-thread suspend
+/// counts like the Windows path), so suspending twice needs only one
+/// resume and there is no `StillSuspended` settle to poll: a delivered
+/// `SIGCONT` has resumed the process. The essential-process guards are the
+/// same ones the Windows suspend path runs.
+#[cfg(target_os = "macos")]
+pub fn set_suspended(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    suspend: bool,
+) -> Result<(), ActionError> {
+    macos_refuse_system_or_self(pid)?;
+    let BirthTime::Verified(birth) = create_time.birth() else {
+        return Err(ActionError::NotFound);
+    };
+    verify_instance(pid, InstancePolicy::Verified(birth))?;
+    if suspend {
+        macos_require_suspendable(pid)?;
+        macos_signal(pid, libc::SIGSTOP)
+    } else {
+        macos_signal(pid, libc::SIGCONT)
+    }
+}
+
+/// Terminates a process and all of its descendants, deepest first.
+/// Descendants are enumerated per parent with `proc_listchildpids`; every
+/// target retains its birth time and is verified again by `terminate_one`.
+#[cfg(target_os = "macos")]
+pub fn terminate_tree_with<E: From<ActionError>>(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    mut terminate_one: impl FnMut(u32, ProcessBirthMs) -> Result<(), E>,
+    classify_error: impl Fn(&E) -> (bool, bool),
+) -> Result<TreeKillReport, E> {
+    if create_time.is_pending() {
+        return Err(ActionError::NotFound.into());
+    }
+    match process_birth_ms(pid) {
+        Ok(actual) if actual == create_time => {}
+        _ => return Err(ActionError::NotFound.into()),
+    }
+
+    fn collect(
+        pid: u32,
+        birth: ProcessBirthMs,
+        visited: &mut HashSet<u32>,
+        deepest_first: &mut Vec<(u32, ProcessBirthMs)>,
+    ) {
+        for child in macos_children(pid) {
+            if child == pid || !visited.insert(child) {
+                continue;
+            }
+            let Ok(child_birth) = process_birth_ms(child) else {
+                continue;
+            };
+            // A child must start after its parent; otherwise the parent pid
+            // was reused (the Windows lineage rule).
+            if birth.is_known() && child_birth.is_known() && birth <= child_birth {
+                collect(child, child_birth, visited, deepest_first);
+                deepest_first.push((child, child_birth));
+            }
+        }
+    }
+
+    let mut visited = HashSet::from([pid]);
+    let mut deepest_first = Vec::new();
+    collect(pid, create_time, &mut visited, &mut deepest_first);
+
+    let mut report = TreeKillReport::default();
+    for (p, c) in deepest_first {
+        match terminate_one(p, c) {
+            Ok(()) => report.note_outcome(true, false, false),
+            Err(err) => {
+                let (criticality_unknown, service_outdated) = classify_error(&err);
+                report.note_outcome(false, criticality_unknown, service_outdated);
+            }
+        }
+    }
+    terminate_one(pid, create_time)?;
+    report.terminated += 1;
+    Ok(report)
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct TreeKillReport {
@@ -505,7 +989,6 @@ pub struct TreeKillReport {
     pub service_outdated: bool,
 }
 
-#[cfg(windows)]
 impl TreeKillReport {
     /// Counts how ending one descendant went.
     fn note_outcome(&mut self, ok: bool, criticality_unknown: bool, service_outdated: bool) {
@@ -572,6 +1055,427 @@ pub fn terminate_tree_with<E: From<ActionError>>(
         }
     }
     terminate_one(root.0, root.1)?;
+    report.terminated += 1;
+    Ok(report)
+}
+
+// ---------------------------------------------------------------------------
+// Linux process actions.
+//
+// Same contract as the macOS path above: every operation first verifies
+// the pid + birth instance (`InstancePolicy` against `/proc/<pid>/stat`
+// starttime + `btime`, shared with the collector), then the
+// essential-process guards run, and only then is a signal or
+// setpriority issued. `libc` is a Linux dependency of this crate.
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+impl Priority {
+    // ponytail: the same one-nice-per-class band mapping as macOS
+    // (negative nice needs CAP_SYS_NICE or root, so AboveNormal and up
+    // fail with AccessDenied unprivileged instead of a quiet clamp).
+    fn nice(self) -> libc::c_int {
+        match self {
+            Priority::Idle => 19,
+            Priority::BelowNormal => 10,
+            Priority::Normal => 0,
+            Priority::AboveNormal => -5,
+            Priority::High => -10,
+            Priority::Realtime => -20,
+        }
+    }
+
+    fn from_nice(nice: libc::c_int) -> Self {
+        if nice <= -16 {
+            Priority::Realtime
+        } else if nice <= -8 {
+            Priority::High
+        } else if nice < 0 {
+            Priority::AboveNormal
+        } else if nice == 0 {
+            Priority::Normal
+        } else if nice <= 14 {
+            Priority::BelowNormal
+        } else {
+            Priority::Idle
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_last_errno() -> libc::c_int {
+    std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_clear_errno() {
+    unsafe { *libc::__errno_location() = 0 };
+}
+
+#[cfg(target_os = "linux")]
+fn linux_from_errno(errno: libc::c_int) -> ActionError {
+    // ponytail: same mapping as macOS — `ActionError::Os` carries an
+    // HRESULT-shaped code on Windows, so a raw errno there would be
+    // misread at the host boundary.
+    match errno {
+        libc::EPERM | libc::EACCES => ActionError::AccessDenied,
+        libc::ESRCH => ActionError::NotFound,
+        _ => ActionError::Failed,
+    }
+}
+
+/// The birth time (Unix ms) of the process instance currently carrying
+/// `pid`, from `btime` plus `/proc/<pid>/stat` starttime. This is the
+/// Linux counterpart of the `GetProcessTimes` read the Windows verify
+/// path uses, and the same computation the collector uses.
+#[cfg(target_os = "linux")]
+pub fn process_birth_ms(pid: u32) -> Result<ProcessBirthMs, ActionError> {
+    crate::collector::linux::birth_ms_of(pid)
+        .map(ProcessBirthMs::from_raw)
+        .ok_or(ActionError::NotFound)
+}
+
+/// Verifies that `pid` still carries the instance `policy` names and
+/// returns its birth time. The Linux counterpart of
+/// `open_with_policy`'s check; there is no handle to hold, so callers
+/// must re-verify immediately before acting.
+#[cfg(target_os = "linux")]
+pub(crate) fn verify_instance(
+    pid: u32,
+    policy: InstancePolicy,
+) -> Result<ProcessBirthMs, ActionError> {
+    let actual = process_birth_ms(pid)?;
+    if policy.matches(actual) {
+        Ok(actual)
+    } else {
+        Err(ActionError::NotFound)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_refuse_system_or_self(pid: u32) -> Result<(), ActionError> {
+    // pid 0 does not exist on Linux; pid 1 (systemd) has no
+    // recoverable stall, and acting on Argus itself is refused on
+    // Windows too.
+    if pid == 0 || pid == 1 || pid == std::process::id() {
+        Err(ActionError::Refused)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_signal(pid: u32, signal: libc::c_int) -> Result<(), ActionError> {
+    let rc = unsafe { libc::kill(pid as libc::pid_t, signal) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let errno = linux_last_errno();
+        crate::diagnostics::warn(
+            "process action signal",
+            format!("errno={errno}; pid={pid}; signal={signal}"),
+        );
+        Err(linux_from_errno(errno))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_get_nice(pid: u32) -> Result<libc::c_int, ActionError> {
+    linux_clear_errno();
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+    // -1 is a valid nice value; only an error when errno was set.
+    if nice == -1 && linux_last_errno() != 0 {
+        Err(linux_from_errno(linux_last_errno()))
+    } else {
+        Ok(nice)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_set_nice(pid: u32, nice: libc::c_int) -> Result<(), ActionError> {
+    // Negative nice needs CAP_SYS_NICE or root; the errno map above
+    // reports that as AccessDenied instead of clamping quietly.
+    let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, nice) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        let errno = linux_last_errno();
+        crate::diagnostics::warn(
+            "process action setpriority",
+            format!("errno={errno}; pid={pid}; nice={nice}"),
+        );
+        Err(linux_from_errno(errno))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_image_name(pid: u32) -> Option<String> {
+    if let Ok(target) = std::fs::read_link(format!("/proc/{pid}/exe")) {
+        let text = target.to_string_lossy();
+        let text = text.strip_suffix(" (deleted)").unwrap_or(&text);
+        let base = text.rsplit('/').next().unwrap_or_default();
+        if !base.is_empty() {
+            return Some(base.to_owned());
+        }
+    }
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    crate::collector::linux::parse_stat(&text)
+        .map(|stat| stat.comm)
+        .filter(|comm| !comm.is_empty())
+}
+
+/// Whether the instance at `pid` is one whose stall or end cannot be
+/// undone from Argus. Linux has no `IsProcessCritical`; the pid 0/1
+/// floor plus the `essential_image` names are the guard, and a
+/// process whose image cannot be read is `CriticalityUnknown`, never
+/// permitted (the Windows rule that a failed check never authorizes
+/// the operation).
+#[cfg(target_os = "linux")]
+fn linux_criticality(pid: u32) -> Result<bool, ActionError> {
+    if pid == 0 || pid == 1 {
+        return Ok(true);
+    }
+    match linux_image_name(pid) {
+        Some(name) => Ok(essential_image(&name)
+            || matches!(
+                name.to_lowercase().as_str(),
+                "systemd" | "systemd-journald" | "init"
+            )),
+        None => Err(ActionError::CriticalityUnknown),
+    }
+}
+
+/// Direct children of every pid, from one `/proc` roster pass of
+/// `stat` ppids (ppid -> children pids).
+///
+/// ponytail: the collector's roster is private to that module, so
+/// this layer reads the ppids itself (the macOS path does the same
+/// with `proc_listchildpids`). Ceiling: share the roster if it is
+/// ever exposed `pub(crate)`.
+#[cfg(target_os = "linux")]
+fn linux_children_map() -> std::collections::HashMap<u32, Vec<u32>> {
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    let Ok(read) = std::fs::read_dir("/proc") else {
+        return children;
+    };
+    for entry in read.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        if let Some(stat) = crate::collector::linux::parse_stat(&text)
+            && stat.ppid != pid
+        {
+            children.entry(stat.ppid).or_default().push(pid);
+        }
+    }
+    children
+}
+
+/// Terminates the process instance identified by `pid` + `create_time`.
+#[cfg(target_os = "linux")]
+pub fn terminate(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    allow_critical: bool,
+) -> Result<(), ActionError> {
+    linux_refuse_system_or_self(pid)?;
+    let policy = InstancePolicy::from_birth(create_time)?;
+    verify_instance(pid, policy)?;
+    permit_termination(linux_criticality(pid), allow_critical)?;
+    linux_signal(pid, libc::SIGKILL)
+}
+
+/// Ends the given instances and waits up to `wait` for them to be
+/// gone; returns how many were ended. Mirrors the macOS path
+/// (best-effort priority raise first), with birth re-reads instead
+/// of handle waits.
+#[cfg(target_os = "linux")]
+pub fn end_and_wait(targets: &[(u32, ProcessBirthMs)], wait: Duration) -> usize {
+    let mut pending: Vec<(u32, ProcessBirthMs)> = Vec::new();
+    for &(pid, create_time) in targets {
+        if linux_refuse_system_or_self(pid).is_err() {
+            continue;
+        }
+        let Ok(policy) = InstancePolicy::from_birth(create_time) else {
+            continue;
+        };
+        if verify_instance(pid, policy).is_err()
+            || permit_termination(linux_criticality(pid), false).is_err()
+        {
+            continue;
+        }
+        // Best effort, as on Windows: ending a starved process
+        // finishes faster once it holds the CPU. Needs privilege;
+        // failure is ignored.
+        let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, pid as libc::id_t, -10) };
+        if linux_signal(pid, libc::SIGKILL).is_ok() {
+            pending.push((pid, create_time));
+        }
+    }
+    let ended = pending.len();
+    let deadline = Instant::now() + wait;
+    while !pending.is_empty() && Instant::now() < deadline {
+        pending.retain(|&(pid, create_time)| {
+            matches!(process_birth_ms(pid), Ok(actual) if actual == create_time)
+        });
+        if !pending.is_empty() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    ended
+}
+
+/// Sets the priority class of a process instance and returns the
+/// class it ended up with, read back through `getpriority`.
+#[cfg(target_os = "linux")]
+pub fn set_priority(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    priority: Priority,
+) -> Result<Priority, ActionError> {
+    let policy = InstancePolicy::from_birth(create_time)?;
+    verify_instance(pid, policy)?;
+    linux_set_nice(pid, priority.nice())?;
+    Ok(linux_get_nice(pid).map(Priority::from_nice).unwrap_or(priority))
+}
+
+/// ponytail: Linux `ioprio_set` could carry this, but mapping the
+/// Windows hint levels onto idle/best-effort/real-time classes is a
+/// model decision this phase does not take. Return the structured
+/// unsupported error, as on macOS, instead of simulating the hint.
+#[cfg(target_os = "linux")]
+pub fn set_io_priority(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    priority: IoPriority,
+) -> Result<IoPriority, ActionError> {
+    let _ = (pid, create_time);
+    if !priority.settable() {
+        return Err(ActionError::Refused);
+    }
+    Err(ActionError::UnsupportedPlatform)
+}
+
+/// ponytail: no Linux equivalent of the Windows memory priority
+/// (page residency trimming hint). Structured unsupported error,
+/// never a faked success.
+#[cfg(target_os = "linux")]
+pub fn set_memory_priority(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    priority: MemoryPriority,
+) -> Result<MemoryPriority, ActionError> {
+    let _ = (pid, create_time, priority);
+    Err(ActionError::UnsupportedPlatform)
+}
+
+/// ponytail: Linux has no EcoQoS/power-throttling equivalent to
+/// switch a process into. Return the structured unsupported error;
+/// never simulate the efficiency mode the Windows path applies.
+#[cfg(target_os = "linux")]
+pub fn set_efficiency_mode(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    on: bool,
+) -> Result<(), ActionError> {
+    let _ = (pid, create_time, on);
+    Err(ActionError::UnsupportedPlatform)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_require_suspendable(pid: u32) -> Result<(), ActionError> {
+    if linux_criticality(pid)? {
+        return Err(ActionError::Critical);
+    }
+    Ok(())
+}
+
+/// Suspends or resumes a process instance with `SIGSTOP`/`SIGCONT`.
+///
+/// ponytail: signals are process-wide on Linux (no per-thread
+/// suspend counts like the Windows path), so suspending twice needs
+/// only one resume, exactly as on macOS.
+#[cfg(target_os = "linux")]
+pub fn set_suspended(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    suspend: bool,
+) -> Result<(), ActionError> {
+    linux_refuse_system_or_self(pid)?;
+    let BirthTime::Verified(birth) = create_time.birth() else {
+        return Err(ActionError::NotFound);
+    };
+    verify_instance(pid, InstancePolicy::Verified(birth))?;
+    if suspend {
+        linux_require_suspendable(pid)?;
+        linux_signal(pid, libc::SIGSTOP)
+    } else {
+        linux_signal(pid, libc::SIGCONT)
+    }
+}
+
+/// Terminates a process and all of its descendants, deepest first.
+/// Descendants come from one `/proc` ppid pass; every target retains
+/// its birth time and is verified again by `terminate_one`.
+#[cfg(target_os = "linux")]
+pub fn terminate_tree_with<E: From<ActionError>>(
+    pid: u32,
+    create_time: ProcessBirthMs,
+    mut terminate_one: impl FnMut(u32, ProcessBirthMs) -> Result<(), E>,
+    classify_error: impl Fn(&E) -> (bool, bool),
+) -> Result<TreeKillReport, E> {
+    if create_time.is_pending() {
+        return Err(ActionError::NotFound.into());
+    }
+    match process_birth_ms(pid) {
+        Ok(actual) if actual == create_time => {}
+        _ => return Err(ActionError::NotFound.into()),
+    }
+    let children = linux_children_map();
+
+    fn collect(
+        pid: u32,
+        birth: ProcessBirthMs,
+        children: &std::collections::HashMap<u32, Vec<u32>>,
+        visited: &mut HashSet<u32>,
+        deepest_first: &mut Vec<(u32, ProcessBirthMs)>,
+    ) {
+        if let Some(kids) = children.get(&pid) {
+            for &child in kids {
+                if child == pid || !visited.insert(child) {
+                    continue;
+                }
+                let Ok(child_birth) = process_birth_ms(child) else {
+                    continue;
+                };
+                // A child must start after its parent; otherwise the
+                // parent pid was reused (the Windows lineage rule).
+                if birth.is_known() && child_birth.is_known() && birth <= child_birth {
+                    collect(child, child_birth, children, visited, deepest_first);
+                    deepest_first.push((child, child_birth));
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::from([pid]);
+    let mut deepest_first = Vec::new();
+    collect(pid, create_time, &children, &mut visited, &mut deepest_first);
+
+    let mut report = TreeKillReport::default();
+    for (p, c) in deepest_first {
+        match terminate_one(p, c) {
+            Ok(()) => report.note_outcome(true, false, false),
+            Err(err) => {
+                let (criticality_unknown, service_outdated) = classify_error(&err);
+                report.note_outcome(false, criticality_unknown, service_outdated);
+            }
+        }
+    }
+    terminate_one(pid, create_time)?;
     report.terminated += 1;
     Ok(report)
 }

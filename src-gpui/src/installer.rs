@@ -1,3 +1,4 @@
+#[cfg(windows)]
 use argus_app::ports::{DialogPromptPort, PromptKind};
 
 #[cfg(windows)]

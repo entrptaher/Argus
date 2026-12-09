@@ -43,7 +43,19 @@ fn limits_evict_whole_oldest_days_and_protect_writer_and_today() {
         )
         .unwrap();
         assert_eq!(days(&dir), expected);
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), expected.len() * 5 + 3);
+        // The macOS flock lease file stays in the directory (Windows deletes
+        // its lease on close); it is not a history file.
+        let count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|name| name != ".argus-history-maintenance.lock")
+            })
+            .count();
+        assert_eq!(count, expected.len() * 5 + 3);
         maintenance::maintain_at(
             &dir,
             options(None, Some(0), HistoryDetail::Full),
@@ -270,6 +282,7 @@ fn recovery_discards_only_unpublished_partial_copies() {
     fs::remove_dir_all(dest).unwrap();
 }
 
+#[cfg(windows)]
 fn volume_id(path: &Path) -> u32 {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::GetFileInformationByHandle};
@@ -279,6 +292,7 @@ fn volume_id(path: &Path) -> u32 {
     info.dwVolumeSerialNumber
 }
 
+#[cfg(windows)]
 fn interrupt_after_primary(tag: &str, destination_root: &Path, same_volume: bool) {
     let source = temp_dir(tag);
     let dest = destination_root.join(format!("{tag}-dest-{}", std::process::id()));
@@ -351,11 +365,13 @@ fn migration_exit_child() {
 }
 
 #[test]
+#[cfg(windows)]
 fn interrupted_move_on_same_volume() {
     interrupt_after_primary("interrupted-same", &std::env::temp_dir(), true);
 }
 
 #[test]
+#[cfg(windows)]
 #[ignore = "requires ARGUS_HISTORY_TEST_SECOND_VOLUME on a second writable volume"]
 fn interrupted_move_across_volumes() {
     let second = PathBuf::from(std::env::var_os("ARGUS_HISTORY_TEST_SECOND_VOLUME").unwrap());

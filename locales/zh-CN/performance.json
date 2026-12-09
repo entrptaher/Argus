@@ -524,7 +524,9 @@
     "utilSource": {
       "windows": "Windows 引擎",
       "process": "进程引擎计数",
-      "nvml": "NVIDIA 核心"
+      "nvml": "NVIDIA 核心",
+      "macos": "IOKit 引擎",
+      "linux": "Linux 引擎"
     },
     "engineUtilization": "引擎利用率",
     "dedicatedMemory": "专用 GPU 内存",

@@ -825,7 +825,11 @@ impl Desktop {
             FontTarget::Theme(FontRole::Mono) => vec![
                 div()
                     .text_size(theme::font(12.))
-                    .child(r"C:\Windows\System32\svchost.exe -k netsvcs -p")
+                    .child(if cfg!(target_os = "macos") {
+                        "/usr/libexec/argus-helper -k netsvcs -p"
+                    } else {
+                        r"C:\Windows\System32\svchost.exe -k netsvcs -p"
+                    })
                     .into_any_element(),
                 div()
                     .text_size(theme::font(12.))

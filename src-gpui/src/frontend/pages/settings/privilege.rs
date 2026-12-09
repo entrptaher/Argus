@@ -1,7 +1,15 @@
 //! Privileges: running as administrator, the privileged service, the kernel
 //! sensors and the task manager replacement, with what each card offers.
+#[cfg(windows)]
 use argus_service::taskmgr::TaskmgrState;
+#[cfg(windows)]
 use argus_service::{ManageServiceAction, RepairAction, ServiceState};
+#[cfg(not(windows))]
+use crate::service::taskmgr::TaskmgrState;
+#[cfg(not(windows))]
+use crate::service::{ManageServiceAction, RepairAction, ServiceState};
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 use super::super::section_rail::SectionCard;
 use super::*;
@@ -186,7 +194,11 @@ impl Desktop {
             }))
             .into_any_element(),
         ];
-        if let Some(status) = status {
+        // Installing or managing the service is a Windows part; the card
+        // keeps its status and the refresh above on macOS.
+        if !cfg!(target_os = "macos")
+            && let Some(status) = status
+        {
             match status.state {
                 ServiceState::NotInstalled => controls.push(action(
                     self,
@@ -641,8 +653,10 @@ impl Desktop {
         } else {
             "settings.taskManager.openNative"
         });
-        controls.push(
-            self.btn("taskmgr-open-native", "", None, Tone::Plain)
+        // There is no native Task Manager to open on macOS.
+        if !cfg!(target_os = "macos") {
+            controls.push(
+                self.btn("taskmgr-open-native", "", None, Tone::Plain)
                 .accessibility_label(open_label.clone())
                 .child(div().flex_shrink_0().child(self.glyph("ExternalLinkIcon")))
                 .child(div().min_w_0().whitespace_normal().child(open_label))
@@ -672,7 +686,8 @@ impl Desktop {
                     );
                 }))
                 .into_any_element(),
-        );
+            );
+        }
         let note = status.map_or_else(
             || label("settings.taskManager.retry"),
             |status| crate::errors::format_taskmgr_detail(&status.detail),
@@ -896,6 +911,8 @@ fn stopped(scm: Option<ServiceState>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{AdministratorView, administrator_view, stopped, uninstall_body};
+    #[cfg(not(windows))]
+    use crate::service as argus_service;
 
     #[test]
     fn the_removal_says_what_becomes_of_the_task_manager_entry() {

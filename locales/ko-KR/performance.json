@@ -524,7 +524,9 @@
     "utilSource": {
       "windows": "Windows 엔진",
       "process": "프로세스별 엔진 카운터",
-      "nvml": "NVIDIA GPU 코어"
+      "nvml": "NVIDIA GPU 코어",
+      "macos": "IOKit 엔진",
+      "linux": "Linux 엔진"
     },
     "engineUtilization": "엔진 사용률",
     "dedicatedMemory": "전용 GPU 메모리",

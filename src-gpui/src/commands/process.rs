@@ -8,6 +8,8 @@ use crate::AppState;
 use crate::native_runtime::Host;
 use crate::shell;
 use crate::updater;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 pub fn desktop_shell() -> Option<crate::explorer::Identity> {
     app_commands::desktop_shell()
@@ -23,24 +25,69 @@ pub fn run_task(
 ) -> Result<(), crate::tasks::TaskError> {
     let owner = app
         .get_window("main")
-        .and_then(|w| w.hwnd().ok())
-        .map_or(0, |h| h.0 as usize);
+        .and_then(|w| w.owner_handle())
+        .unwrap_or(0);
     crate::tasks::launch_with(owner, options)
 }
 
 /// Opens Control Panel's User Accounts, as Task Manager's "Manage user
 /// accounts" does. Started with the desktop's rights also when Argus is
 /// elevated: Control Panel asks for elevation where a change needs it.
+/// macOS opens the Users pane of System Settings instead.
 pub fn open_user_accounts(app: &Host) -> Result<(), crate::tasks::TaskError> {
-    let owner = app
-        .get_window("main")
-        .and_then(|w| w.hwnd().ok())
-        .map_or(0, |h| h.0 as usize);
-    crate::tasks::launch(
-        owner,
-        "control.exe /name Microsoft.UserAccounts".into(),
-        false,
-    )
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("/usr/bin/open")
+            .arg("x-apple.systempreferences:com.apple.preference.users")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| {
+                let mut failure = crate::tasks::TaskError::default();
+                failure.code = error.raw_os_error().unwrap_or(50).max(0) as u32;
+                failure
+            })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = app;
+        // Users & Groups settings: GNOME first, then KDE's module.
+        let mut failure = crate::tasks::TaskError::default();
+        for (program, args) in [
+            ("gnome-control-center", &["user-accounts"][..]),
+            ("kcmshell6", &["kcm_users"][..]),
+            ("kcmshell5", &["kcm_users"][..]),
+        ] {
+            match std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(_) => return Ok(()),
+                Err(error) => {
+                    failure.code = error.raw_os_error().unwrap_or(50).max(0) as u32;
+                }
+            }
+        }
+        Err(failure)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let owner = app
+            .get_window("main")
+            .and_then(|w| w.owner_handle())
+            .unwrap_or(0);
+        crate::tasks::launch(
+            owner,
+            "control.exe /name Microsoft.UserAccounts".into(),
+            false,
+        )
+    }
 }
 
 /// Signs a user out of the sessions the process list showed for them. Acts

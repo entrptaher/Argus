@@ -177,8 +177,15 @@ impl Desktop {
             window.request_animation_frame();
         }
         let tray = self.tray_cards(window, cx);
-        let desktop = self.desktop_cards(window, cx);
-        let (taskbar, taskbar_overlays) = self.taskbar_cards(window, cx);
+        // The desktop and taskbar monitors are on-screen parts of Windows;
+        // on macOS neither exists, so their sections are not built at all.
+        let (desktop, taskbar, taskbar_overlays) = if cfg!(target_os = "macos") {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            let desktop = self.desktop_cards(window, cx);
+            let (taskbar, taskbar_overlays) = self.taskbar_cards(window, cx);
+            (desktop, taskbar, taskbar_overlays)
+        };
         let thresholds = self.threshold_cards(window, cx);
         let planned = COMPONENTS
             .iter()
@@ -214,13 +221,16 @@ impl Desktop {
                 cards,
                 overlays,
             };
-        let sections = vec![
+        let mut sections = vec![
             section("tray", tray, Vec::new()),
             section("desktop", desktop, Vec::new()),
             section("taskbar", taskbar, taskbar_overlays),
             section("thresholds", thresholds, Vec::new()),
             section("planned", planned, Vec::new()),
         ];
+        if cfg!(target_os = "macos") {
+            sections.retain(|section| !matches!(section.entry.key, "desktop" | "taskbar"));
+        }
         self.section_page(
             "components",
             |this| &mut this.nav.components_rail,
@@ -239,7 +249,15 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.clear_section_search("components", window, cx);
-        if let Some(index) = SECTIONS.iter().position(|key| *key == section) {
+        // The rail's indexes count only the sections the page shows.
+        let visible: Vec<&'static str> = SECTIONS
+            .iter()
+            .copied()
+            .filter(|key| {
+                !(cfg!(target_os = "macos") && matches!(*key, "desktop" | "taskbar"))
+            })
+            .collect();
+        if let Some(index) = visible.iter().position(|key| *key == section) {
             self.nav.components_rail.open_at(index);
         }
         if self.nav.page != Page::Components {
@@ -332,39 +350,46 @@ impl Desktop {
         let icon_terms = looks
             .iter()
             .map(|(name, _)| label(&format!("components.tray.icon.{name}")));
-        vec![
-            self.setting_text(
-                "trayIcon",
-                "TrayIcon",
-                "components.tray.icon.title",
-                "components.tray.icon.desc",
-                vec![icon],
-            )
-            .with_terms(icon_terms),
-            self.setting_text(
+        // The tray icon, its hover card and what a right click opens
+        // are Windows tray parts; closing into the status item works
+        // on macOS too (see `platform::install_close_interception`).
+        let mut cards = Vec::new();
+        if !cfg!(target_os = "macos") {
+            cards.push(
+                self.setting_text(
+                    "trayIcon",
+                    "TrayIcon",
+                    "components.tray.icon.title",
+                    "components.tray.icon.desc",
+                    vec![icon],
+                )
+                .with_terms(icon_terms),
+            );
+            cards.push(self.setting_text(
                 "trayCard",
                 "PointerIcon",
                 "components.tray.card.title",
                 "components.tray.card.desc",
                 vec![card],
-            ),
-            self.setting_text(
+            ));
+            cards.push(self.setting_text(
                 "trayMenu",
                 "DashboardIcon",
                 "components.tray.menu.title",
                 "components.tray.menu.desc",
                 vec![menu],
-            ),
-            self.setting_text(
-                "closeToTray",
-                "CloseIcon",
-                "settings.startup.closeToTray.title",
-                "settings.startup.closeToTray.desc",
-                vec![close],
-            ),
-            self.tray_page_setting(cx),
-            interval,
-        ]
+            ));
+        }
+        cards.push(self.setting_text(
+            "closeToTray",
+            "CloseIcon",
+            "settings.startup.closeToTray.title",
+            "settings.startup.closeToTray.desc",
+            vec![close],
+        ));
+        cards.push(self.tray_page_setting(cx));
+        cards.push(interval);
+        cards
     }
 
     /// The rows of options for one kind of reading, from the sample: one row

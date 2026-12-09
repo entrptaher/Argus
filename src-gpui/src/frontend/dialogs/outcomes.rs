@@ -325,6 +325,7 @@ impl Desktop {
             // them (`accessDeniedPrivileged`); without them the usual guidance shows.
             PendingCommand::ServiceStartType { name, start_type }
                 if meta.registry_start_type_allowed
+                    && !cfg!(target_os = "macos")
                     && matches!(error, HostActionError::AccessDeniedPrivileged) =>
             {
                 self.offer_registry_start_type(

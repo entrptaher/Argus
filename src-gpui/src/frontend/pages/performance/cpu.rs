@@ -311,6 +311,11 @@ impl Desktop {
             (sys.thread_count, "performance.cpu.threads"),
             (sys.handle_count, "performance.cpu.handles"),
         ] {
+            // Handle counts come from a Windows kernel counter; on macOS
+            // they have no source and would only ever read zero.
+            if !cfg!(windows) && title == "performance.cpu.handles" {
+                continue;
+            }
             stats.push(self.stat(label(title), theme::count(f64::from(value)), None, None));
         }
         stats.push(self.stat_element(

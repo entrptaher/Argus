@@ -68,6 +68,17 @@ pub fn memory_info() -> MemoryInfo {
     info
 }
 
+/// macOS installed memory from `hw.memsize`. Slot count, speed, form
+/// factor, and DRAM kind have no user-space sysctl source and stay
+/// unknown (None / 0). ponytail: a privileged helper is the upgrade path.
+#[cfg(target_os = "macos")]
+pub fn memory_info() -> MemoryInfo {
+    MemoryInfo {
+        installed: super::macos::sysctl_u64("hw.memsize").unwrap_or(0),
+        ..Default::default()
+    }
+}
+
 #[cfg(windows)]
 fn read_memory_device(d: &[u8], info: &mut MemoryInfo) {
     let u16_at = |o: usize| d.get(o..o + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));

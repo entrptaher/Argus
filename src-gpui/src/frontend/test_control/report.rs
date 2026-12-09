@@ -160,6 +160,7 @@ impl Desktop {
                 .unwrap_or_default();
             let about_max = f32::from(self.nav.about_scroll.max_offset().y);
             let about_offset = f32::from(self.nav.about_scroll.offset().y).abs();
+            #[cfg(windows)]
             let native_window = self.host.get_window("main").and_then(|native| {
                 use windows::Win32::{Foundation::RECT, UI::WindowsAndMessaging::*};
                 let hwnd = native.hwnd().ok()?;
@@ -177,6 +178,30 @@ impl Desktop {
                         && (f32::from(viewport.height) - client.bottom as f32).abs() < 1.
                 }))
             });
+            #[cfg(not(windows))]
+            let native_window: Option<serde_json::Value> = None;
+            #[cfg(windows)]
+            let graphics = json!({"softwareRequested":gpui_kit::gpui::windows_software_rendering_requested(),
+                "software":window.gpu_specs().map(|specs| specs.is_software_emulated),
+                "requestedAdapter":match gpui_kit::gpui::windows_graphics_request() {
+                    gpui_kit::gpui::WindowsGraphicsRequest::Auto => json!("auto"),
+                    gpui_kit::gpui::WindowsGraphicsRequest::Software => json!("software"),
+                    gpui_kit::gpui::WindowsGraphicsRequest::Adapter(target) => json!({
+                        "vendorId": target.vendor_id,
+                        "deviceId": target.device_id,
+                        "subSysId": target.sub_sys_id,
+                        "pci": target.pci,
+                    }),
+                },
+                "adapter":window.windows_graphics_adapter().map(|target| json!({
+                    "vendorId": target.vendor_id,
+                    "deviceId": target.device_id,
+                    "subSysId": target.sub_sys_id,
+                    "pci": target.pci,
+                }))});
+            #[cfg(not(windows))]
+            let graphics = json!({"softwareRequested":false,
+                "software":window.gpu_specs().map(|specs| specs.is_software_emulated)});
             let mut layout = json!({"event":"ui-layout","label":label,"page":self.nav.page,"device":self.perf.device,
                 "vitals":self.vitals_band_state(window.scale_factor()),
                 "visibility":{"enabled":self.prefs.get::<bool>(visibility::preference(self.nav.page),false),
@@ -193,24 +218,7 @@ impl Desktop {
                 "animations":{"ui":!cx.reduce_motion(),"window":crate::window_motion::enabled(),"charts":format!("{:?}",self.charts.clock.borrow().mode)},
                 "cpuTemperatureHistory":{"recentSamples":temperature.len().min(60),"recentMissing":temperature.iter().rev().take(60).filter(|(_,value)|value.is_none()).count(),"last":temperature.last().and_then(|(_,value)|*value)},
                 "systemBackdrop":crate::platform::supports_backdrop(),"backgroundAlpha":theme::Palette::current(cx).background.a,
-                "graphics":{"softwareRequested":gpui_kit::gpui::windows_software_rendering_requested(),
-                    "software":window.gpu_specs().map(|specs| specs.is_software_emulated),
-                    "requestedAdapter":match gpui_kit::gpui::windows_graphics_request() {
-                        gpui_kit::gpui::WindowsGraphicsRequest::Auto => json!("auto"),
-                        gpui_kit::gpui::WindowsGraphicsRequest::Software => json!("software"),
-                        gpui_kit::gpui::WindowsGraphicsRequest::Adapter(target) => json!({
-                            "vendorId": target.vendor_id,
-                            "deviceId": target.device_id,
-                            "subSysId": target.sub_sys_id,
-                            "pci": target.pci,
-                        }),
-                    },
-                    "adapter":window.windows_graphics_adapter().map(|target| json!({
-                        "vendorId": target.vendor_id,
-                        "deviceId": target.device_id,
-                        "subSysId": target.sub_sys_id,
-                        "pci": target.pci,
-                    }))},
+                "graphics":graphics,
                 "userGroups":{"mode":self.user_grouping().key(),"grouped":self.user_groups().is_some(),
                     "users":model::UserGroups::new(self.snapshot.as_deref().map(|s| s.sessions.as_slice()).unwrap_or_default()).users(),
                     "headings":self.process.rows.iter().filter(|row|row.user.is_some()).map(|row|json!({"key":row.key,"title":row.title,"count":row.entry_count(),"expanded":row.expanded})).collect::<Vec<_>>()},

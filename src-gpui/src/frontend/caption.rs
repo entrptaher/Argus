@@ -9,12 +9,23 @@
 //! an ordinary control of the client area.
 use super::*;
 use gpui_kit::component::{ActiveTheme, GlobalState, Icon, IconName, Sizable};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A press on the title row that may become a window drag (macOS). Set on
+/// mouse-down, consumed on the first move with the button held, cleared on
+/// release. `TitleBar::window_options` sets `app_owns_titlebar_drag`, so
+/// AppKit never moves the window itself on macOS.
+static TITLE_DRAG_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// A caption button, as Windows draws its own.
 const BUTTON_WIDTH: f32 = 46.;
 const BUTTON_HEIGHT: f32 = 32.;
-/// Keep on top, minimize, maximize and close.
+/// Keep on top, minimize, maximize and close. On macOS only the pin is
+/// drawn: the native traffic lights carry minimize, zoom and close.
+#[cfg(not(target_os = "macos"))]
 const BUTTONS: f32 = 4.;
+#[cfg(target_os = "macos")]
+const BUTTONS: f32 = 1.;
 const MIN_TITLE_WIDTH: f32 = 96.;
 /// The preference that keeps the main window above other windows.
 pub(super) const KEEP_ON_TOP: &str = "alwaysOnTop";
@@ -61,7 +72,24 @@ impl Desktop {
             // test, and the move loop swallows its release, so a selection
             // started by it would follow the pointer afterwards.
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                if cfg!(target_os = "macos") {
+                    TITLE_DRAG_PENDING.store(true, Ordering::Relaxed);
+                }
                 GlobalState::suppress_text_selection(cx)
+            })
+            // macOS: a press that moves becomes a window drag; a plain
+            // click on the row (buttons, search box) never reaches this.
+            .on_mouse_move(|event: &MouseMoveEvent, window, cx| {
+                if cfg!(target_os = "macos")
+                    && event.pressed_button == Some(MouseButton::Left)
+                    && TITLE_DRAG_PENDING.swap(false, Ordering::Relaxed)
+                {
+                    window.start_window_move();
+                    cx.stop_propagation();
+                }
+            })
+            .on_mouse_up(MouseButton::Left, |_, _, _| {
+                TITLE_DRAG_PENDING.store(false, Ordering::Relaxed);
             })
             .child(
                 div()
@@ -157,34 +185,48 @@ impl Desktop {
             }));
         div()
             .flex()
-            .h(px(BUTTON_HEIGHT))
-            .when(!compact, |buttons| buttons.child(keep))
-            .child(native(
-                "minimize",
-                WindowControlArea::Min,
-                IconName::WindowMinimize,
-                plain,
-            ))
-            .child(if window.is_maximized() {
-                native(
-                    "restore",
-                    WindowControlArea::Max,
-                    IconName::WindowRestore,
-                    plain,
-                )
+            // macOS draws no native caption buttons; the pin shares the
+            // 48 px title row and its centre line with the brand block and
+            // the traffic lights, so the row is full height there.
+            .h(px(if cfg!(target_os = "macos") {
+                48.
             } else {
-                native(
-                    "maximize",
-                    WindowControlArea::Max,
-                    IconName::WindowMaximize,
-                    plain,
-                )
+                BUTTON_HEIGHT
+            }))
+            .when(cfg!(target_os = "macos"), |buttons| buttons.items_center())
+            .when(!compact, |buttons| buttons.child(keep))
+            // macOS: the native traffic lights are the window controls; the
+            // caption areas above are Windows hit-testing and do not click
+            // through here. Drawing both puts two close buttons on screen.
+            .when(!cfg!(target_os = "macos"), |buttons| {
+                buttons
+                    .child(native(
+                        "minimize",
+                        WindowControlArea::Min,
+                        IconName::WindowMinimize,
+                        plain,
+                    ))
+                    .child(if window.is_maximized() {
+                        native(
+                            "restore",
+                            WindowControlArea::Max,
+                            IconName::WindowRestore,
+                            plain,
+                        )
+                    } else {
+                        native(
+                            "maximize",
+                            WindowControlArea::Max,
+                            IconName::WindowMaximize,
+                            plain,
+                        )
+                    })
+                    .child(native(
+                        "close",
+                        WindowControlArea::Close,
+                        IconName::WindowClose,
+                        close,
+                    ))
             })
-            .child(native(
-                "close",
-                WindowControlArea::Close,
-                IconName::WindowClose,
-                close,
-            ))
     }
 }

@@ -1,5 +1,7 @@
 //! Context menu geometry, entries and keyboard/pointer interaction.
 use super::*;
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 /// `.menu-item`: row height, and its padding and the gap between icon, label and hint.
 const ROW: f32 = 30.;
@@ -1404,8 +1406,8 @@ impl Desktop {
         // The other lists copy the cells shown as their details, taken now:
         // a connection can leave the list while its menu is open.
         let details = self.cells_text(&row, cx);
-        // Their name column is what Ctrl+C copies; it gets its own item, as
-        // the process list's copy submenu has "Name".
+        // Their name column is what the copy shortcut copies; it gets its
+        // own item, as the process list's copy submenu has "Name".
         let first = tables::first_column(self.nav.page);
         let name_cell = details
             .is_some()
@@ -1429,8 +1431,8 @@ impl Desktop {
         };
         // The other lists gather their copies in one submenu, the clicked
         // column's too, so the menu keeps its height whatever it holds (a
-        // note adds a row): the page's own copies, the name (Ctrl+C), the
-        // column, then the details (Ctrl+Shift+C).
+        // note adds a row): the page's own copies, the name (the copy
+        // shortcut), the column, then the details (copy-details shortcut).
         if let Some(details) = details {
             let mut more = Vec::new();
             if let Some((name, value)) = name_cell {
@@ -1439,7 +1441,7 @@ impl Desktop {
                         name,
                         FrontendAction::CopyAs(value, label("actions.copyWhat.name")),
                     )
-                    .hint("Ctrl+C"),
+                    .hint(super::layout::copy_hint()),
                 );
             }
             more.extend(cell.map(column_item));
@@ -1449,7 +1451,7 @@ impl Desktop {
                     label("processes.menu.details"),
                     FrontendAction::CopyAs(details, label("actions.copyWhat.details")),
                 )
-                .hint("Ctrl+Shift+C"),
+                .hint(super::layout::copy_details_hint()),
             );
             items = list_copy::gather_copies(items, more, label("common.edit.copy"));
         } else if let Some(cell) = cell {
@@ -1585,7 +1587,7 @@ impl Desktop {
                 FrontendAction::Dialog("end".into(), args.clone()),
             )
             .icon("EndIcon")
-            .hint("Del")
+            .hint(super::layout::end_process_hint())
             .disabled(!identity_ready)
             .danger(),
         );
@@ -1673,7 +1675,14 @@ impl Desktop {
             )
             .icon("DumpIcon")
             .disabled(!identity_ready || kernel);
-            items.push(if argus_core::dump::holds_credentials(&primary.name) {
+            #[cfg(windows)]
+            let holds_credentials = argus_core::dump::holds_credentials(&primary.name);
+            #[cfg(not(windows))]
+            let holds_credentials = {
+                let _ = &primary.name;
+                false
+            };
+            items.push(if holds_credentials {
                 dump.disabled(true)
                     .detail(label("processes.menu.dumpCredentials"))
             } else {
@@ -1701,7 +1710,7 @@ impl Desktop {
                 label("processes.column.name.label"),
                 FrontendAction::Copy(row.title.clone(), "actions.copyWhat.name"),
             )
-            .hint("Ctrl+C"),
+            .hint(super::layout::copy_hint()),
             MenuItem::new(
                 label("processes.column.imageName.label"),
                 FrontendAction::Copy(primary.name.to_string(), "actions.copyWhat.imageName"),
@@ -1745,7 +1754,7 @@ impl Desktop {
                 label("processes.menu.details"),
                 FrontendAction::CopyDetails(row.key.clone()),
             )
-            .hint("Ctrl+Shift+C"),
+            .hint(super::layout::copy_details_hint()),
         );
         items.push(
             MenuItem::new(label("common.edit.copy"), FrontendAction::CloseOverlay)
@@ -1967,6 +1976,11 @@ impl Desktop {
             ("manual", StartType::Manual),
             ("disabled", StartType::Disabled),
         ] {
+            // Delayed automatic start is a registry-only offer, and there
+            // is no registry behind it on macOS.
+            if cfg!(target_os = "macos") && start_key == "autoDelayed" {
+                continue;
+            }
             items.push(
                 MenuItem::new(
                     // `type` is a keyword, so the placeholder is passed by name.
@@ -1982,7 +1996,8 @@ impl Desktop {
                         name: name.to_owned(),
                         start_type,
                         display: (!display.is_empty()).then(|| display.to_owned()),
-                        registry_start_type_allowed: registry_allowed,
+                        registry_start_type_allowed: registry_allowed
+                            && !cfg!(target_os = "macos"),
                     }),
                 )
                 .checked(current == start_key),

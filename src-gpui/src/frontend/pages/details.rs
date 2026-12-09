@@ -867,7 +867,10 @@ impl Desktop {
 
     /// Why a process shows no disk reading, of `requests` or of bytes.
     pub(in crate::frontend) fn missing_disk_hint(&self, requests: bool) -> String {
+        #[cfg(windows)]
         use argus_service::ServiceState;
+        #[cfg(not(windows))]
+        use crate::service::ServiceState;
         let processes = self.snapshot.as_ref().map_or(&[][..], |s| &s.processes);
         let bytes = processes.iter().any(|p| {
             p.disk_read.is_some()

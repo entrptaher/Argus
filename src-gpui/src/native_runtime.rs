@@ -14,8 +14,16 @@ use std::{
         atomic::{AtomicI32, AtomicIsize, Ordering},
     },
 };
-pub use url::Url;
+#[cfg(all(test, not(windows)))]
+use crate::service as argus_service;
+#[cfg(windows)]
 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
+
+/// The native handle the interface passes back to platform code. Windows uses
+/// the window's `HWND`; macOS/Linux have no integer handle here, so the
+/// bound main window is marked with a placeholder.
+#[cfg(not(windows))]
+pub(crate) const BOUND_WINDOW: isize = 1;
 
 pub type Result<T> = anyhow::Result<T>;
 pub use argus_app::channel::Channel;
@@ -38,8 +46,52 @@ impl Paths {
 /// sandbox without access to the real application-data folders can run them.
 const TEST_DATA_ROOT: &str = "ARGUS_TEST_DATA_ROOT";
 impl Paths {
+    #[cfg(windows)]
     fn directory(&self, base: &str) -> Result<PathBuf> {
         self.directory_in(base, |name| std::env::var_os(name))
+    }
+    /// macOS keeps configuration and local data in
+    /// `~/Library/Application Support/<identifier>` and logs in
+    /// `~/Library/Logs/<identifier>`.
+    #[cfg(target_os = "macos")]
+    fn directory(&self, base: &str) -> Result<PathBuf> {
+        self.directory_in(base, |name| {
+            if name == TEST_DATA_ROOT {
+                return std::env::var_os(TEST_DATA_ROOT);
+            }
+            let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+            let library = match name {
+                "Application Support" => PathBuf::from(home).join("Library/Application Support"),
+                "Logs" => PathBuf::from(home).join("Library/Logs"),
+                _ => return None,
+            };
+            Some(library.into_os_string())
+        })
+    }
+    /// Linux follows XDG: configuration in `$XDG_CONFIG_HOME` (fallback
+    /// `~/.config`), local data in `$XDG_DATA_HOME` (fallback
+    /// `~/.local/share`). The `base` keys are `"config"` and
+    /// `"local data"`; the test-data redirect joins them literally,
+    /// as on the other platforms.
+    #[cfg(target_os = "linux")]
+    fn directory(&self, base: &str) -> Result<PathBuf> {
+        fn xdg(variable: &str, fallback: &str) -> Option<std::ffi::OsString> {
+            if let Some(value) = std::env::var_os(variable).filter(|v| !v.is_empty()) {
+                return Some(value);
+            }
+            let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+            Some(PathBuf::from(home).join(fallback).into_os_string())
+        }
+        self.directory_in(base, |name| {
+            if name == TEST_DATA_ROOT {
+                return std::env::var_os(TEST_DATA_ROOT);
+            }
+            match name {
+                "config" => xdg("XDG_CONFIG_HOME", ".config"),
+                "local data" => xdg("XDG_DATA_HOME", ".local/share"),
+                _ => None,
+            }
+        })
     }
     /// `<base>\<identifier>`, or `<ARGUS_TEST_DATA_ROOT>\<base>\<identifier>`
     /// for a test identity when that root is set; other identities never move.
@@ -59,13 +111,41 @@ impl Paths {
         )
         .join(&self.id))
     }
+    #[cfg(windows)]
     pub fn app_config_dir(&self) -> Result<PathBuf> {
         self.directory("APPDATA")
     }
+    #[cfg(target_os = "macos")]
+    pub fn app_config_dir(&self) -> Result<PathBuf> {
+        self.directory("Application Support")
+    }
+    #[cfg(target_os = "linux")]
+    pub fn app_config_dir(&self) -> Result<PathBuf> {
+        self.directory("config")
+    }
+    #[cfg(windows)]
     pub fn app_local_data_dir(&self) -> Result<PathBuf> {
         self.directory("LOCALAPPDATA")
     }
+    #[cfg(target_os = "macos")]
+    pub fn app_local_data_dir(&self) -> Result<PathBuf> {
+        self.directory("Application Support")
+    }
+    #[cfg(target_os = "linux")]
+    pub fn app_local_data_dir(&self) -> Result<PathBuf> {
+        self.directory("local data")
+    }
+    #[cfg(windows)]
     pub fn app_log_dir(&self) -> Result<PathBuf> {
+        Ok(self.app_local_data_dir()?.join("logs"))
+    }
+    #[cfg(target_os = "macos")]
+    pub fn app_log_dir(&self) -> Result<PathBuf> {
+        self.directory("Logs")
+    }
+    #[cfg(target_os = "linux")]
+    pub fn app_log_dir(&self) -> Result<PathBuf> {
+        // Logs beside the local data, as on Windows (`local\logs`).
         Ok(self.app_local_data_dir()?.join("logs"))
     }
 }
@@ -317,16 +397,31 @@ impl HostServices {
     pub fn set_instance_hwnd(&self, hwnd: isize) {
         self.0.instance_hwnd.store(hwnd, Ordering::Release);
     }
+    #[cfg(windows)]
     pub fn take_instance_hwnd(&self) -> Option<HWND> {
         let value = self.0.instance_hwnd.swap(0, Ordering::AcqRel);
         (value != 0).then_some(HWND(value as _))
     }
+    #[cfg(windows)]
     pub fn bind_window(&self, hwnd: HWND) {
         self.0.hwnd.store(hwnd.0 as isize, Ordering::Release);
     }
+    /// Records that the main window exists. macOS has no integer window
+    /// handle to keep; the marker only tells `get_window("main")` the window
+    /// is there.
+    #[cfg(not(windows))]
+    pub fn bind_window(&self) {
+        self.0.hwnd.store(BOUND_WINDOW, Ordering::Release);
+    }
+    #[cfg(windows)]
     pub fn hwnd(&self) -> Option<HWND> {
         let value = self.0.hwnd.load(Ordering::Acquire);
         (value != 0).then_some(HWND(value as _))
+    }
+    #[cfg(not(windows))]
+    pub fn hwnd(&self) -> Option<isize> {
+        let value = self.0.hwnd.load(Ordering::Acquire);
+        (value != 0).then_some(value)
     }
     pub fn get_window(&self, label: &str) -> Option<NativeWindow> {
         (label == "main" && self.0.hwnd.load(Ordering::Acquire) != 0)
@@ -372,6 +467,7 @@ pub struct NativeWindow {
 }
 impl NativeWindow {
     /// GPUI defers hidden-window placement until activation. Size it without showing or activating it.
+    #[cfg(windows)]
     pub fn prepare_hidden_size(&self, width: f32, height: f32) -> Result<()> {
         use windows::Win32::{Foundation::RECT, UI::HiDpi::GetDpiForWindow};
         unsafe {
@@ -393,22 +489,58 @@ impl NativeWindow {
         }
         Ok(())
     }
+    #[cfg(windows)]
     pub fn hwnd(&self) -> Result<HWND> {
         let value = self.host.0.hwnd.load(Ordering::Acquire);
         anyhow::ensure!(value != 0, "window unavailable");
         Ok(HWND(value as _))
     }
+    /// The placeholder only marks that the main window exists.
+    #[cfg(not(windows))]
+    pub fn hwnd(&self) -> Result<isize> {
+        let value = self.host.0.hwnd.load(Ordering::Acquire);
+        anyhow::ensure!(value != 0, "window unavailable");
+        Ok(value)
+    }
+    /// The owner value a launched task or UAC prompt is given. Windows uses
+    /// the `HWND` as a number.
+    #[cfg(windows)]
+    pub fn owner_handle(&self) -> Option<usize> {
+        self.hwnd().ok().map(|handle| handle.0 as usize)
+    }
+    #[cfg(not(windows))]
+    pub fn owner_handle(&self) -> Option<usize> {
+        self.hwnd().ok().map(|handle| handle as usize)
+    }
+    /// GPUI places the already-created window; there is nothing to resize
+    /// before it shows.
+    #[cfg(not(windows))]
+    pub fn prepare_hidden_size(&self, _width: f32, _height: f32) -> Result<()> {
+        Ok(())
+    }
     pub fn app_handle(&self) -> &Host {
         &self.host
     }
 
+    /// A bound main window is shown; GPUI keeps the real visibility.
+    #[cfg(not(windows))]
+    pub fn is_visible(&self) -> Result<bool> {
+        Ok(self.host.0.hwnd.load(Ordering::Acquire) != 0)
+    }
+    #[cfg(not(windows))]
+    pub fn is_minimized(&self) -> Result<bool> {
+        Ok(false)
+    }
+    #[cfg(windows)]
     pub fn is_visible(&self) -> Result<bool> {
         Ok(unsafe { IsWindowVisible(self.hwnd()?).as_bool() })
     }
+    #[cfg(windows)]
     pub fn is_minimized(&self) -> Result<bool> {
         Ok(unsafe { IsIconic(self.hwnd()?).as_bool() })
     }
 
+    #[cfg(windows)]
     pub fn set_title(&self, title: &str) -> Result<()> {
         let text: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
         unsafe {
@@ -416,8 +548,17 @@ impl NativeWindow {
         }
         Ok(())
     }
+    #[cfg(not(windows))]
+    pub fn set_title(&self, _title: &str) -> Result<()> {
+        Ok(())
+    }
+    #[cfg(windows)]
     pub fn set_focus(&self) -> Result<()> {
         crate::activation::focus(self.hwnd()?);
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    pub fn set_focus(&self) -> Result<()> {
         Ok(())
     }
 }
@@ -426,10 +567,13 @@ mod tests {
     use super::Paths;
     use std::{ffi::OsString, path::PathBuf};
 
-    fn lookup(root: Option<&str>) -> impl Fn(&str) -> Option<OsString> {
+    fn lookup<'a>(
+        app_data: &'a str,
+        root: Option<&'a str>,
+    ) -> impl Fn(&str) -> Option<OsString> + 'a {
         let root = root.map(OsString::from);
         move |name| match name {
-            "APPDATA" => Some(r"C:\Users\a\AppData\Roaming".into()),
+            "APPDATA" | "Application Support" | "config" => Some(app_data.into()),
             "ARGUS_TEST_DATA_ROOT" => root.clone(),
             _ => None,
         }
@@ -443,22 +587,40 @@ mod tests {
         let real = Paths {
             id: "dev.argus.taskmanager".into(),
         };
-        assert_eq!(
-            test.directory_in("APPDATA", lookup(Some(r"D:\work\target\test-profiles")))
-                .unwrap(),
-            PathBuf::from(r"D:\work\target\test-profiles\APPDATA\dev.argus.taskmanager.test.shots")
+        #[cfg(windows)]
+        let (base, app_data, root_dir) = (
+            "APPDATA",
+            r"C:\Users\a\AppData\Roaming",
+            r"D:\work\target\test-profiles",
+        );
+        #[cfg(target_os = "macos")]
+        let (base, app_data, root_dir) = (
+            "Application Support",
+            "/Users/a/Library/Application Support",
+            "/work/target/test-profiles",
+        );
+        #[cfg(target_os = "linux")]
+        let (base, app_data, root_dir) = (
+            "config",
+            "/home/a/.config",
+            "/work/target/test-profiles",
         );
         assert_eq!(
-            real.directory_in("APPDATA", lookup(Some(r"D:\work\target\test-profiles")))
+            test.directory_in(base, lookup(app_data, Some(root_dir)))
                 .unwrap(),
-            PathBuf::from(r"C:\Users\a\AppData\Roaming\dev.argus.taskmanager")
+            PathBuf::from(root_dir).join(base).join(&test.id)
+        );
+        assert_eq!(
+            real.directory_in(base, lookup(app_data, Some(root_dir)))
+                .unwrap(),
+            PathBuf::from(app_data).join(&real.id)
         );
         for root in [None, Some("")] {
             assert_eq!(
-                test.directory_in("APPDATA", lookup(root)).unwrap(),
-                PathBuf::from(r"C:\Users\a\AppData\Roaming\dev.argus.taskmanager.test.shots")
+                test.directory_in(base, lookup(app_data, root)).unwrap(),
+                PathBuf::from(app_data).join(&test.id)
             );
         }
-        assert!(test.directory_in("LOCALAPPDATA", lookup(None)).is_err());
+        assert!(test.directory_in("LOCALAPPDATA", lookup(app_data, None)).is_err());
     }
 }

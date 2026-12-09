@@ -544,7 +544,9 @@
     "utilSource": {
       "windows": "Motores Windows",
       "process": "Motores de proceso",
-      "nvml": "Núcleo de GPU de NVIDIA"
+      "nvml": "Núcleo de GPU de NVIDIA",
+      "macos": "Motores IOKit",
+      "linux": "Motores Linux"
     },
     "engineUtilization": "Utilización del motor",
     "dedicatedMemory": "Memoria dedicada de GPU",

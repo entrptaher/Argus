@@ -41,6 +41,7 @@ fn disk(index: u32) -> Disk {
             size: 1024,
             bus: "nvme",
             ssd: Some(true),
+            smart_failed: None,
             removable: false,
             volumes: vec![],
         }),

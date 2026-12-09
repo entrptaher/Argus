@@ -21,6 +21,25 @@ fn open_with_share(opts: &mut OpenOptions, mode: u32, path: &Path) -> std::io::R
     opts.open(path)
 }
 
+/// Writer exclusion outside Windows: an exclusive flock on the writer
+/// handle mirrors the Windows share mode that makes a second writer fail.
+#[cfg(not(windows))]
+fn lock_writer(file: &std::fs::File) -> std::io::Result<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "watch store is open by another writer",
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn lock_writer(_file: &std::fs::File) -> std::io::Result<()> {
+    Ok(())
+}
+
 pub const FILE_NAME: &str = "program-watch.v1.bin";
 const MAGIC: &[u8; 8] = b"ARGWCH01";
 const HEADER: u64 = 1 << 20;
@@ -213,6 +232,7 @@ impl Store {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true).create_new(true);
         let mut file = open_with_share(&mut opts, 1, path).map_err(|_| WatchError::Storage)?;
+        lock_writer(&file).map_err(|_| WatchError::Storage)?;
         let result = (|| -> std::io::Result<()> {
             file.write_all(MAGIC)?;
             file.write_all(&(encoded.len() as u32).to_le_bytes())?;
@@ -264,7 +284,9 @@ impl Store {
     fn open_writer(path: &Path) -> std::io::Result<File> {
         let mut opts = OpenOptions::new();
         opts.read(true).write(true);
-        open_with_share(&mut opts, 1, path)
+        let file = open_with_share(&mut opts, 1, path)?;
+        lock_writer(&file)?;
+        Ok(file)
     }
 
     pub(super) fn delete_saved(path: &Path) -> Result<(), WatchError> {
@@ -282,7 +304,11 @@ impl Store {
             Ok(file) => Self::read(file, now)
                 .map(drop)
                 .map_err(|_| std::io::ErrorKind::InvalidData.into()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(32) => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == Some(32) =>
+            {
                 Ok(())
             }
             Err(e) => Err(e),

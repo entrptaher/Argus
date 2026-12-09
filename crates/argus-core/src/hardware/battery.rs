@@ -430,3 +430,185 @@ mod ops {
 
 #[cfg(windows)]
 use ops::{describe, ioctl, query_u32, status};
+
+// ---------------------------------------------------------------------------
+// macOS collection (user-space only).
+//
+// Percent and charging state come from `/usr/bin/pmset -g batt` text.
+// None of the IOKit battery properties are read in v1.
+// ponytail: tool-exec text parsing is the v1 fallback; the result is
+// cached for 15 seconds so sampling does not spawn a process per tick.
+// Ceiling: IOPS / IOKit SMCPowerSource if a helper is approved.
+//
+// Capacity (mWh), rate, voltage, temperature, cycle count, chemistry,
+// and manufacture date have no pmset text source and stay None / empty.
+// `critical` stays false: pmset reports no critical flag and a percent
+// threshold would be an invented policy, not a reading.
+
+#[cfg(target_os = "macos")]
+const MACOS_BATTERY_REFRESH: std::time::Duration = std::time::Duration::from_secs(15);
+
+#[cfg(target_os = "macos")]
+pub(crate) struct BatteryTracker {
+    cached: Vec<BatteryStats>,
+    refreshed_at: Option<std::time::Instant>,
+}
+
+#[cfg(target_os = "macos")]
+impl BatteryTracker {
+    pub fn new() -> Self {
+        Self {
+            cached: Vec::new(),
+            refreshed_at: None,
+        }
+    }
+
+    pub fn sample(&mut self) -> Vec<BatteryStats> {
+        if self
+            .refreshed_at
+            .is_none_or(|at| at.elapsed() >= MACOS_BATTERY_REFRESH)
+        {
+            self.cached = super::macos::run_tool_text("/usr/bin/pmset", &["-g", "batt"])
+                .map(|text| parse_pmset_batt(&text))
+                .unwrap_or_default();
+            self.refreshed_at = Some(std::time::Instant::now());
+        }
+        self.cached.clone()
+    }
+}
+
+/// Parses `pmset -g batt` output, for example:
+/// `Now drawing from 'Battery Power'`
+/// ` -InternalBattery-0 (id=1234567)	42%; discharging; 3:21 remaining present: true`
+#[cfg(any(target_os = "macos", test))]
+fn parse_pmset_batt(text: &str) -> Vec<BatteryStats> {
+    let plugged_header = text.contains("'AC Power'");
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let Some(pct_end) = line.find('%') else {
+            continue;
+        };
+        let Some(percent) = line[..pct_end]
+            .split_whitespace()
+            .next_back()
+            .and_then(|tok| tok.parse::<f32>().ok())
+        else {
+            continue;
+        };
+        let percent = percent.clamp(0.0, 100.0);
+        let mut fields = line[pct_end..].split(';');
+        let _ = fields.next(); // "%..." remainder of the percent field
+        let state_word = fields.next().unwrap_or_default().trim().to_ascii_lowercase();
+        let rest = fields.next().unwrap_or_default();
+        let plugged = plugged_header
+            || matches!(
+                state_word.as_str(),
+                "charging" | "charged" | "finishing charge"
+            );
+        let state: &'static str = if state_word == "charging" || state_word == "finishing charge"
+        {
+            "charging"
+        } else if state_word == "discharging" {
+            "discharging"
+        } else if plugged && percent >= 99.5 {
+            "full"
+        } else {
+            "idle"
+        };
+        // Seconds until empty, only while discharging (model semantics).
+        let remaining = (state == "discharging")
+            .then(|| {
+                rest.split_whitespace().find_map(|tok| {
+                    tok.split_once(':').and_then(|(h, m)| {
+                        Some(
+                            h.parse::<u32>()
+                                .ok()?
+                                .saturating_mul(3600)
+                                .saturating_add(
+                                    m.trim_end_matches(|c: char| !c.is_ascii_digit())
+                                        .parse::<u32>()
+                                        .ok()?
+                                        .saturating_mul(60),
+                                ),
+                        )
+                    })
+                })
+            })
+            .flatten();
+        let (name, id) = pmset_battery_identity(line);
+        out.push(BatteryStats {
+            info: Arc::new(BatteryInfo {
+                id,
+                name,
+                ..Default::default()
+            }),
+            percent,
+            state,
+            plugged_in: plugged,
+            remaining,
+            ..Default::default()
+        });
+    }
+    out
+}
+
+/// `-InternalBattery-0 (id=1234567)` -> (name `InternalBattery-0`, id `1234567`).
+#[cfg(any(target_os = "macos", test))]
+fn pmset_battery_identity(line: &str) -> (String, String) {
+    let name = line
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('-')
+        .to_owned();
+    let id = line
+        .split("id=")
+        .nth(1)
+        .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| name.clone());
+    (name, id)
+}
+
+#[cfg(test)]
+mod macos_tests {
+    use super::parse_pmset_batt;
+
+    #[test]
+    fn parses_charging_on_ac_power() {
+        let text = "Now drawing from 'AC Power'\n -InternalBattery-0 (id=1234567)\t85%; charging; 2:34 remaining present: true\n";
+        let stats = parse_pmset_batt(text);
+        assert_eq!(stats.len(), 1);
+        let b = &stats[0];
+        assert_eq!(b.percent, 85.0);
+        assert_eq!(b.state, "charging");
+        assert!(b.plugged_in);
+        assert_eq!(b.remaining, None);
+        assert_eq!(b.info.id, "1234567");
+        assert_eq!(b.info.name, "InternalBattery-0");
+        assert_eq!(b.capacity, None);
+        assert_eq!(b.rate, None);
+    }
+
+    #[test]
+    fn parses_discharging_with_remaining_time() {
+        let text = "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=42)\t42%; discharging; 3:21 remaining present: true\n";
+        let stats = parse_pmset_batt(text);
+        assert_eq!(stats.len(), 1);
+        let b = &stats[0];
+        assert_eq!((b.percent, b.state, b.plugged_in), (42.0, "discharging", false));
+        assert_eq!(b.remaining, Some(3 * 3600 + 21 * 60));
+    }
+
+    #[test]
+    fn parses_charged_as_full_and_desktop_as_no_battery() {
+        let charged = parse_pmset_batt(
+            "Now drawing from 'AC Power'\n -InternalBattery-0 (id=7)\t100%; charged; 0:00 remaining present: true\n",
+        );
+        assert_eq!(charged[0].state, "full");
+        assert_eq!(charged[0].remaining, None);
+        assert!(parse_pmset_batt("Now drawing from 'AC Power'\n").is_empty());
+        assert!(parse_pmset_batt("").is_empty());
+    }
+}

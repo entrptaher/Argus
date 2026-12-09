@@ -352,3 +352,474 @@ mod tests {
         assert!(addresses.is_empty());
     }
 }
+
+// ---------------------------------------------------------------------------
+// macOS collection (user-space only).
+//
+// Interface names, flags, and addresses come from `getifaddrs` (libc FFI).
+// Adapter model has no getifaddrs source and stays empty. Throughput
+// and link speed come from the `CTL_NET` / `PF_ROUTE` / `AF_LINK` /
+// `NET_RT_IFLIST2` sysctl (`if_msghdr2` + `if_data64`, exposed by libc):
+// 64-bit `ifi_ibytes` / `ifi_obytes` deltas become rx/tx bytes per
+// second and `ifi_baudrate` becomes the link speed in bits per second,
+// matching the Windows `NicTracker` semantics (first sample and a
+// reset counter report 0, the model's only unknown for these fields).
+// On this macOS the byte counters arrive zero-extended from 32-bit
+// counters (verified against `netstat -ib`, whose totals match modulo
+// 2^32), so they wrap at 4 GiB; a wrap interval saturates to 0 like
+// a Windows reset instead of reporting a huge bogus rate.
+// The interface name rides in the `sockaddr_dl` that follows each
+// `RTM_IFINFO2` header (`ifm_addrs` `RTA_IFP`); `if_data64` itself has
+// no name field. ponytail: the sockaddr walk trusts each `sa_len` and
+// falls back to scanning the message tail for a plausible link
+// sockaddr; the ceiling is a stricter per-address-family walk.
+//
+// Kind classification needs the hardware-port names that getifaddrs does
+// not carry, so `/usr/sbin/networksetup -listallhardwareports` is run
+// once at construction and cached.
+// ponytail: tool-exec fallback for the device -> port mapping; the text
+// format is stable but unversioned. Interfaces absent from that mapping
+// are dropped when the mapping exists (tunnels and other virtual
+// interfaces), and only `en*` devices are kept when it does not.
+
+#[cfg(target_os = "macos")]
+pub(crate) struct NicTracker {
+    /// Device name (`en0`) to hardware port name (`Wi-Fi`, `Ethernet`).
+    ports: std::collections::HashMap<String, String>,
+    /// Previous cumulative (rx, tx) bytes per interface name.
+    prev: std::collections::HashMap<String, (u64, u64)>,
+    prev_at: Option<std::time::Instant>,
+    /// `en*` names already seen unmapped, so the hardware-port map is
+    /// rebuilt only when a genuinely new interface appears, not every
+    /// sample while one stays unmapped.
+    unmapped_seen: std::collections::HashSet<String>,
+}
+
+/// Cumulative counters from one `NET_RT_IFLIST2` read.
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+struct MacIfCounters {
+    rx: u64,
+    tx: u64,
+    baudrate: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl NicTracker {
+    pub fn new() -> Self {
+        let ports = super::macos::run_tool_text(
+            "/usr/sbin/networksetup",
+            &["-listallhardwareports"],
+        )
+        .map(|text| parse_hardware_ports(&text))
+        .unwrap_or_default();
+        Self {
+            ports,
+            prev: std::collections::HashMap::new(),
+            prev_at: None,
+            unmapped_seen: std::collections::HashSet::new(),
+        }
+    }
+
+    pub fn sample(&mut self) -> Vec<NicStats> {
+        let now = std::time::Instant::now();
+        let secs = self
+            .prev_at
+            .map(|at| now.duration_since(at).as_secs_f64())
+            .filter(|s| *s > 0.0);
+        let counters = macos_if_counters();
+        // A sampled `en*` interface the port map does not know (a new
+        // adapter appeared since startup): rebuild the map once, and
+        // only for names not seen unmapped before.
+        if !self.ports.is_empty() {
+            let unmapped: Vec<String> = counters
+                .keys()
+                .filter(|name| name.starts_with("en") && !self.ports.contains_key(*name))
+                .cloned()
+                .collect();
+            if unmapped.iter().any(|name| !self.unmapped_seen.contains(name)) {
+                if let Some(text) = super::macos::run_tool_text(
+                    "/usr/sbin/networksetup",
+                    &["-listallhardwareports"],
+                ) {
+                    self.ports = parse_hardware_ports(&text);
+                }
+            }
+            self.unmapped_seen = unmapped.into_iter().collect();
+        }
+        let out = macos_interfaces(&self.ports, &counters, &self.prev, secs);
+        // Keep baselines only for interfaces reported this sample, as
+        // the Windows tracker rebuilds `prev` from its current rows.
+        let mut next_prev: std::collections::HashMap<String, (u64, u64)> =
+            std::collections::HashMap::new();
+        for stats in &out {
+            if let Some(c) = counters.get(stats.info.name.as_str()) {
+                next_prev.insert(stats.info.name.clone(), (c.rx, c.tx));
+            }
+        }
+        self.prev = next_prev;
+        self.prev_at = Some(now);
+        out
+    }
+}
+
+/// Reads every interface's cumulative counters via
+/// `sysctl({CTL_NET, PF_ROUTE, 0, AF_LINK, NET_RT_IFLIST2, 0})`.
+/// Constants come from libc, which mirrors the SDK headers
+/// (`AF_LINK` = 18, `NET_RT_IFLIST2` = 6); the sixth level (flags, 0)
+/// is required on Darwin — the 5-element form returns `EINVAL`,
+/// verified live on an M4 under macOS 27. A failed or truncated read
+/// yields an empty map, so every rate falls back to the model's
+/// unknown 0 instead of a fabricated reading.
+#[cfg(target_os = "macos")]
+fn macos_if_counters() -> std::collections::HashMap<String, MacIfCounters> {
+    let mut out = std::collections::HashMap::new();
+    let mut mib: [libc::c_int; 6] = [
+        libc::CTL_NET,
+        libc::PF_ROUTE,
+        0,
+        libc::AF_LINK,
+        libc::NET_RT_IFLIST2,
+        0,
+    ];
+    let mut len: libc::size_t = 0;
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return out;
+    }
+    let mut buf = vec![0u8; len];
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if rc != 0 {
+        return out;
+    }
+    buf.truncate(len);
+
+    // `if_msghdr2` / `if_data64` are `repr(packed(4))` in libc, so the
+    // counters are read with `read_unaligned` at `offset_of!` offsets
+    // instead of by field reference.
+    let header_size = std::mem::size_of::<libc::if_msghdr2>();
+    let off_baudrate = std::mem::offset_of!(libc::if_msghdr2, ifm_data.ifi_baudrate);
+    let off_ibytes = std::mem::offset_of!(libc::if_msghdr2, ifm_data.ifi_ibytes);
+    let off_obytes = std::mem::offset_of!(libc::if_msghdr2, ifm_data.ifi_obytes);
+
+    let mut offset = 0usize;
+    while offset + header_size <= buf.len() {
+        let msglen = u16::from_le_bytes([buf[offset], buf[offset + 1]]) as usize;
+        if msglen == 0 || offset + msglen > buf.len() {
+            break;
+        }
+        // Shorter messages (address announcements) are skipped by
+        // length, not treated as the end of the buffer.
+        if msglen >= header_size && buf[offset + 3] == libc::RTM_IFINFO2 as u8 {
+            // SAFETY: `msglen >= header_size` and the message fits in
+            // `buf`, so every offset below stays inside the buffer.
+            let read_u64 = |extra: usize| unsafe {
+                buf.as_ptr()
+                    .add(offset + extra)
+                    .cast::<u64>()
+                    .read_unaligned()
+            };
+            if let Some(name) =
+                macos_if_name(&buf, offset + header_size, offset + msglen)
+            {
+                out.insert(
+                    name,
+                    MacIfCounters {
+                        rx: read_u64(off_ibytes),
+                        tx: read_u64(off_obytes),
+                        baudrate: read_u64(off_baudrate),
+                    },
+                );
+            }
+        }
+        offset += msglen;
+    }
+    out
+}
+
+/// Interface name from the `sockaddr_dl` (`AF_LINK`) following an
+/// `RTM_IFINFO2` header: `sa_len`, `sa_family`, `sdl_index` (2),
+/// `sdl_type`, `sdl_nlen`, `sdl_alen`, `sdl_slen`, then `sdl_data`.
+/// ponytail: walks by `sa_len` first; if that shape does not hold it
+/// scans the message tail for a plausible link sockaddr (family,
+/// length and a printable name must all agree) rather than failing
+/// the whole read over one padding difference.
+#[cfg(target_os = "macos")]
+fn macos_if_name(buf: &[u8], mut pos: usize, end: usize) -> Option<String> {
+    fn link_name(buf: &[u8], at: usize, end: usize) -> Option<String> {
+        if at + 8 > end {
+            return None;
+        }
+        let sa_len = buf[at] as usize;
+        let nlen = buf[at + 5] as usize;
+        if buf[at + 1] != libc::AF_LINK as u8
+            || nlen == 0
+            || nlen > 32
+            || 8 + nlen > sa_len
+            || at + 8 + nlen > end
+        {
+            return None;
+        }
+        let name = &buf[at + 8..at + 8 + nlen];
+        if !name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-' || *b == b'.')
+        {
+            return None;
+        }
+        std::str::from_utf8(name).ok().map(str::to_owned)
+    }
+    if let Some(name) = link_name(buf, pos, end) {
+        return Some(name);
+    }
+    while pos + 2 <= end {
+        let sa_len = buf[pos] as usize;
+        if sa_len < 2 || pos + sa_len > end {
+            break;
+        }
+        if let Some(name) = link_name(buf, pos, end) {
+            return Some(name);
+        }
+        pos += sa_len;
+    }
+    (pos..end.saturating_sub(8)).find_map(|at| link_name(buf, at, end))
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacIface {
+    name: String,
+    up: bool,
+    mac: Option<String>,
+    ipv4: Vec<String>,
+    ipv6: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_interfaces(
+    ports: &std::collections::HashMap<String, String>,
+    counters: &std::collections::HashMap<String, MacIfCounters>,
+    prev: &std::collections::HashMap<String, (u64, u64)>,
+    secs: Option<f64>,
+) -> Vec<NicStats> {
+    use std::ffi::CStr;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut head) } != 0 || head.is_null() {
+        return Vec::new();
+    }
+    let mut ifaces: Vec<MacIface> = Vec::new();
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: getifaddrs built this linked list; it stays valid until
+        // freeifaddrs below, after the loop. Fields are only read.
+        let entry = unsafe { &*cur };
+        cur = entry.ifa_next;
+        if entry.ifa_name.is_null() {
+            continue;
+        }
+        let name = unsafe { CStr::from_ptr(entry.ifa_name) }
+            .to_string_lossy()
+            .into_owned();
+        if name.is_empty() || (entry.ifa_flags & libc::IFF_LOOPBACK as libc::c_uint) != 0 {
+            continue;
+        }
+        let iface = match ifaces.iter_mut().find(|i| i.name == name) {
+            Some(iface) => iface,
+            None => {
+                ifaces.push(MacIface {
+                    name: name.clone(),
+                    ..Default::default()
+                });
+                ifaces.last_mut().expect("just pushed")
+            }
+        };
+        if entry.ifa_flags & libc::IFF_UP as libc::c_uint != 0 {
+            iface.up = true;
+        }
+        if entry.ifa_addr.is_null() {
+            continue;
+        }
+        let addr = entry.ifa_addr;
+        // SAFETY: addr points at a sockaddr of the reported family with
+        // sa_len bytes; each arm reads only that family's fields.
+        unsafe {
+            match (*addr).sa_family as libc::c_int {
+                libc::AF_INET => {
+                    let sin = addr.cast::<libc::sockaddr_in>();
+                    // s_addr is stored in network byte order; to_ne_bytes
+                    // reproduces the in-memory octet order on any host.
+                    let worker = Ipv4Addr::from((*sin).sin_addr.s_addr.to_ne_bytes());
+                    iface.ipv4.push(worker.to_string());
+                }
+                libc::AF_INET6 => {
+                    let sin6 = addr.cast::<libc::sockaddr_in6>();
+                    let ip = Ipv6Addr::from((*sin6).sin6_addr.s6_addr);
+                    // Link-local addresses are noise here, as on Windows.
+                    if !ip.is_unicast_link_local() {
+                        iface.ipv6.push(ip.to_string());
+                    }
+                }
+                libc::AF_LINK => {
+                    let dl = addr.cast::<libc::sockaddr_dl>();
+                    let (nlen, alen) = ((*dl).sdl_nlen as usize, (*dl).sdl_alen as usize);
+                    if alen == 6 {
+                        // libc's sdl_data array is shorter than the kernel
+                        // allocation; read the MAC through the raw offset
+                        // of sdl_data + nlen, exactly LLADDR() in C.
+                        let start = std::ptr::addr_of!((*dl).sdl_data)
+                            .cast::<u8>()
+                            .add(nlen);
+                        let bytes = std::slice::from_raw_parts(start, alen);
+                        iface.mac = Some(
+                            bytes
+                                .iter()
+                                .map(|b| format!("{b:02X}"))
+                                .collect::<Vec<_>>()
+                                .join("-"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    unsafe { libc::freeifaddrs(head) };
+
+    let mut out: Vec<NicStats> = Vec::new();
+    for iface in ifaces {
+        let known = ports.get(&iface.name);
+        let wanted = match known {
+            Some(_) => true,
+            None => ports.is_empty() && iface.name.starts_with("en"),
+        };
+        if !wanted
+            || !iface.up
+            || (iface.mac.is_none() && iface.ipv4.is_empty() && iface.ipv6.is_empty())
+        {
+            continue;
+        }
+        let kind = match known {
+            Some(port) => macos_kind(port, &iface.name),
+            None if iface.name.starts_with("bridge") || iface.name.starts_with("vmnet") => {
+                "virtual"
+            }
+            None => "other",
+        };
+        // Bytes per second from the cumulative counters, as on
+        // Windows: no previous reading, no interval, or a counter
+        // that went backwards (saturating subtraction) reports 0.
+        let (rx, tx) = match (
+            counters.get(iface.name.as_str()),
+            prev.get(iface.name.as_str()),
+            secs,
+        ) {
+            (Some(c), Some(&(pin, pout)), Some(s)) => (
+                (c.rx.saturating_sub(pin) as f64 / s) as u64,
+                (c.tx.saturating_sub(pout) as f64 / s) as u64,
+            ),
+            _ => (0, 0),
+        };
+        out.push(NicStats {
+            info: Arc::new(NicInfo {
+                id: iface.name.clone(),
+                // The history catalog interpolates this id into channel
+                // keys (`nic.<id>.receive`), so the interface name
+                // itself is the stable per-interface identity here.
+                history_guid: iface.name.clone(),
+                name: iface.name.clone(),
+                description: known.cloned().unwrap_or_default(),
+                kind,
+                // `ifi_baudrate` is linespeed in bits per second, the
+                // model's unit; 0 when the sysctl gave no counter row
+                // (unknown, as on a Windows row with no reported speed).
+                link_speed: counters
+                    .get(iface.name.as_str())
+                    .map_or(0, |c| c.baudrate),
+                mac: iface.mac,
+                ipv4: iface.ipv4,
+                ipv6: iface.ipv6,
+            }),
+            rx,
+            tx,
+        });
+    }
+    out.sort_by_key(|n| n.info.kind == "virtual");
+    out
+}
+
+/// Parses `networksetup -listallhardwareports` blocks into device -> port.
+#[cfg(any(target_os = "macos", test))]
+fn parse_hardware_ports(text: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let mut port: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Hardware Port:") {
+            port = Some(rest.trim().to_owned());
+        } else if let Some(rest) = line.strip_prefix("Device:")
+            && let Some(port_name) = port.take()
+        {
+            map.insert(rest.trim().to_owned(), port_name);
+        }
+    }
+    map
+}
+
+/// Classifies an interface from its hardware-port name.
+/// ponytail: name heuristics (Wi-Fi / Ethernet / Thunderbolt Bridge) are
+/// the v1 mapping; there is no user-space interface-type FFI used here.
+#[cfg(any(target_os = "macos", test))]
+fn macos_kind(port_name: &str, device: &str) -> &'static str {
+    if port_name.contains("Wi-Fi") {
+        "wifi"
+    } else if port_name.contains("Ethernet") {
+        "ethernet"
+    } else if device.starts_with("bridge") || port_name.to_ascii_lowercase().contains("bridge") {
+        "virtual"
+    } else {
+        "other"
+    }
+}
+
+#[cfg(test)]
+mod macos_tests {
+    use super::{macos_kind, parse_hardware_ports};
+
+    #[test]
+    fn hardware_ports_map_devices_to_port_names() {
+        let text = "Hardware Port: Ethernet\nDevice: en0\nEthernet Address: 00:00:00:00:00:00\n\nHardware Port: Wi-Fi\nDevice: en1\nEthernet Address: 00:00:00:00:00:01\n\nVLAN Configurations\n===================\n";
+        let map = parse_hardware_ports(text);
+        assert_eq!(map.get("en0").map(String::as_str), Some("Ethernet"));
+        assert_eq!(map.get("en1").map(String::as_str), Some("Wi-Fi"));
+        assert_eq!(map.len(), 2);
+    }
+
+    #[test]
+    fn port_names_classify_interface_kinds() {
+        assert_eq!(macos_kind("Wi-Fi", "en1"), "wifi");
+        assert_eq!(macos_kind("Ethernet", "en0"), "ethernet");
+        assert_eq!(macos_kind("Ethernet Adapter (en5)", "en5"), "ethernet");
+        assert_eq!(macos_kind("Thunderbolt Bridge", "bridge0"), "virtual");
+        assert_eq!(macos_kind("Thunderbolt 1", "en2"), "other");
+    }
+}

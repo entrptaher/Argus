@@ -1,3 +1,6 @@
+// Only a Windows target embeds the native application resources; the build
+// dependencies exist for that target alone.
+#[cfg(windows)]
 #[path = "../build-support/app-resource.rs"]
 mod app_resource;
 #[path = "../build-support/build-version.rs"]
@@ -10,6 +13,7 @@ fn main() {
     let version = build_version::detect();
     println!("cargo:rustc-env=ARGUS_VERSION={}", version.full);
     println!("cargo:rustc-env=ARGUS_BUILD_NUMBER={}", version.build);
+    #[cfg(windows)]
     app_resource::configure(&version.full, version.build);
     let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-env-changed=ARGUS_BUILD_ASSETS");

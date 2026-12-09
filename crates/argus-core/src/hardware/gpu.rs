@@ -80,6 +80,10 @@ pub enum GpuUtilSource {
     Windows,
     Process,
     Nvml,
+    #[serde(rename = "macos")]
+    MacOS,
+    #[serde(rename = "linux")]
+    Linux,
 }
 
 impl GpuUtilSource {
@@ -88,6 +92,8 @@ impl GpuUtilSource {
             Self::Windows => "windows",
             Self::Process => "process",
             Self::Nvml => "nvml",
+            Self::MacOS => "macos",
+            Self::Linux => "linux",
         }
     }
 }
@@ -833,7 +839,7 @@ fn describe(a: &D3DKMT_ADAPTERINFO, metadata: &mut metadata::Metadata) -> Option
     ))
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 fn processor_graphics(vendor: Option<u32>, pci: Option<Pci>) -> bool {
     vendor == Some(0x8086) && pci == Some((0, 2, 0))
 }
@@ -909,6 +915,7 @@ fn engine_type_name(kind: DXGK_ENGINE_TYPE) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
     use std::time::Duration;
 
     #[test]
@@ -954,6 +961,7 @@ mod tests {
         assert_eq!(adapter_temperature(u16::MAX as u32), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_highest_clock_outlasts_samples_that_do_not_ask_the_driver() {
         let mut kept = None;
@@ -1004,6 +1012,7 @@ mod tests {
         assert_eq!(memory_layout(None), GpuMemoryLayout::Discrete);
     }
 
+    #[cfg(windows)]
     #[test]
     fn processor_graphics_requires_the_intel_vendor_and_processor_pci_function() {
         assert!(processor_graphics(Some(0x8086), Some((0, 2, 0))));
@@ -1171,6 +1180,7 @@ mod tests {
         hw.supplement_integrated_gpu();
         assert!(hw.gpus[1].temperature.is_none());
     }
+    #[cfg(windows)]
     #[test]
     fn an_idle_zero_counter_includes_the_first_busy_interval() {
         let now = Instant::now();
@@ -1181,6 +1191,7 @@ mod tests {
             Some(98.0)
         );
     }
+    #[cfg(windows)]
     #[test]
     fn failed_queries_do_not_turn_three_intervals_of_work_into_a_75_percent_spike() {
         let now = Instant::now();
@@ -1201,6 +1212,7 @@ mod tests {
             Some(25.0)
         );
     }
+    #[cfg(windows)]
     #[test]
     fn reset_and_invalid_counters_reprime_without_underflow() {
         let now = Instant::now();
@@ -1293,5 +1305,461 @@ mod tests {
         g.include_usage(101.0, GpuUtilSource::Nvml);
         g.include_process_engine(Some(0), f32::INFINITY);
         assert_eq!((g.util, g.engines[0]), (100.0, 98.0));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// macOS collection (user-space only).
+//
+// Adapter name and VRAM come from
+// `/usr/sbin/system_profiler SPDisplaysDataType -json`, cached at
+// construction and refreshed every 60 seconds (the tool takes ~0.2 s).
+// Utilization comes from hand-declared IOKit/CoreFoundation FFI: the
+// `PerformanceStatistics` dictionary of each `IOAccelerator` service
+// (Apple Silicon: the `AGXAccelerator*` service). On an M4 that dictionary
+// carries "Device Utilization %" plus per-part "Renderer Utilization %"
+// and "Tiler Utilization %"; device util is that device percent, falling
+// back to the largest engine percent present. A missing key leaves the
+// unknown baseline untouched. Only the one named property is copied:
+// copying all of an accelerator's properties takes milliseconds (macmon
+// reads the same property the same way for GPU memory).
+// ponytail: tool-exec is still the enumeration fallback for name/VRAM —
+// the IOKit services are matched to profiler adapters by position only.
+// Ceiling: IOKit enumeration carrying the adapter name itself.
+//
+// Temperature, fan, power, and clocks stay unknown (model defaults).
+// `engines` names only the parts the dictionary actually reports, never
+// an invented "3D". `shared_total` stays 0: Apple Silicon reports no VRAM
+// split and unified-memory totals are not guessed from RAM size.
+// ponytail: per-process GPU time is readable unprivileged on Apple
+// Silicon (the `IOAccelerator` services' user-client children carry
+// `IOUserClientCreator` = "pid N, name" and `AppUsage`, an array of dicts
+// with cumulative `accumulatedGPUTime` in ns; `macos_gpu_probe` verifies
+// this). Wiring it needs a macOS GPU-process source in `gpu_process.rs` /
+// `collector/macos.rs`, outside this file. Ceiling: sample those clients,
+// delta `accumulatedGPUTime` over the interval into `ProcessGpu::util`.
+// `intel_integrated` also stays false: the Windows rule needs the Intel
+// vendor ID at PCI 0:2:0, which this source does not read.
+
+#[cfg(target_os = "macos")]
+const MACOS_GPU_REFRESH: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(target_os = "macos")]
+pub(crate) struct GpuTracker {
+    cached: Vec<GpuStats>,
+    refreshed_at: Option<std::time::Instant>,
+    /// Opened once: SMC key enumeration is the expensive part, and the
+    /// connection stays valid for the tracker's life.
+    smc: Option<super::smc_macos::Smc>,
+}
+
+#[cfg(target_os = "macos")]
+impl GpuTracker {
+    pub fn new() -> Self {
+        let mut tracker = Self {
+            cached: Vec::new(),
+            refreshed_at: None,
+            smc: super::smc_macos::Smc::open(),
+        };
+        tracker.refresh();
+        tracker
+    }
+
+    pub(crate) fn refresh(&mut self) {
+        let mut cached = super::macos::run_tool_text(
+            "/usr/sbin/system_profiler",
+            &["SPDisplaysDataType", "-json"],
+        )
+        .map(|text| displays_to_gpu_stats(&text))
+        .unwrap_or_default();
+        // Name the engines the driver reports, positionally with the
+        // services: the first service is the built-in adapter the
+        // profiler lists first on Apple Silicon.
+        for (stats, reading) in cached.iter_mut().zip(macos_performance_readings()) {
+            if let Some(info) = Arc::get_mut(&mut stats.info) {
+                info.engines = reading
+                    .engines
+                    .iter()
+                    .filter_map(|(name, value)| value.map(|_| (*name).to_owned()))
+                    .collect();
+            }
+        }
+        self.cached = cached;
+        self.refreshed_at = Some(std::time::Instant::now());
+    }
+
+    pub fn sample(&mut self) -> Vec<GpuStats> {
+        if self
+            .refreshed_at
+            .is_none_or(|at| at.elapsed() >= MACOS_GPU_REFRESH)
+        {
+            self.refresh();
+        }
+        let mut out = self.cached.clone();
+        for (stats, reading) in out.iter_mut().zip(macos_performance_readings()) {
+            apply_macos_reading(stats, &reading);
+        }
+        // GPU die temperatures from SMC (average of the Tg keys), the same
+        // source the CPU package temperature uses.
+        if let Some(temp) = self.smc.as_mut().and_then(|smc| {
+            let values: Vec<f32> = smc
+                .gpu_temperatures()
+                .into_iter()
+                .map(|(_, value)| value)
+                .collect();
+            super::smc_macos::temperature_average(&values)
+        }) {
+            for stats in out.iter_mut() {
+                stats.temperature = Some(temp);
+            }
+        }
+        out
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn valid_percent(value: f32) -> bool {
+    value.is_finite() && (0.0..=100.0).contains(&value)
+}
+
+/// The device percent when present, else the busiest reported part.
+#[cfg(any(target_os = "macos", test))]
+fn macos_device_util(device: Option<f32>, parts: &[Option<f32>]) -> Option<f32> {
+    device
+        .filter(|v| valid_percent(*v))
+        .or_else(|| {
+            parts
+                .iter()
+                .filter_map(|v| *v)
+                .filter(|value| valid_percent(*value))
+                .reduce(f32::max)
+        })
+}
+
+#[cfg(target_os = "macos")]
+struct MacosPerf {
+    device: Option<f32>,
+    /// (engine name as in `GpuInfo::engines`, percent) in report order.
+    engines: Vec<(&'static str, Option<f32>)>,
+}
+
+#[cfg(target_os = "macos")]
+fn apply_macos_reading(stats: &mut GpuStats, reading: &MacosPerf) {
+    let parts: Vec<Option<f32>> = reading.engines.iter().map(|(_, value)| *value).collect();
+    if let Some(util) = macos_device_util(reading.device, &parts) {
+        stats.util = util;
+        stats.util_source = GpuUtilSource::MacOS;
+    }
+    if !stats.info.engines.is_empty() {
+        stats.engines = stats
+            .info
+            .engines
+            .iter()
+            .map(|name| {
+                reading
+                    .engines
+                    .iter()
+                    .find(|(engine, _)| engine == &name.as_str())
+                    .and_then(|(_, value)| *value)
+                    .filter(|v| valid_percent(*v))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const std::ffi::c_char) -> *const std::ffi::c_void;
+    fn IOServiceGetMatchingServices(
+        master_port: u32,
+        matching: *const std::ffi::c_void,
+        iterator: *mut u32,
+    ) -> i32;
+    fn IOIteratorNext(iterator: u32) -> u32;
+    fn IOObjectRelease(object: u32) -> i32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const std::ffi::c_void,
+        allocator: *const std::ffi::c_void,
+        options: u32,
+    ) -> *const std::ffi::c_void;
+}
+
+#[cfg(target_os = "macos")]
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithCString(
+        allocator: *const std::ffi::c_void,
+        c_string: *const std::ffi::c_char,
+        encoding: u32,
+    ) -> *const std::ffi::c_void;
+    fn CFDictionaryGetValue(
+        dict: *const std::ffi::c_void,
+        key: *const std::ffi::c_void,
+    ) -> *const std::ffi::c_void;
+    fn CFNumberGetValue(
+        number: *const std::ffi::c_void,
+        kind: i32,
+        value: *mut std::ffi::c_void,
+    ) -> u8;
+    fn CFRelease(value: *const std::ffi::c_void);
+}
+
+#[cfg(target_os = "macos")]
+const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+#[cfg(target_os = "macos")]
+const K_CF_NUMBER_FLOAT64: i32 = 6;
+#[cfg(target_os = "macos")]
+const K_CF_NUMBER_SINT64: i32 = 4;
+
+/// One `PerformanceStatistics` read per `IOAccelerator` service, in
+/// iterator order; empty when no service or property is readable.
+#[cfg(target_os = "macos")]
+fn macos_performance_readings() -> Vec<MacosPerf> {
+    let matching = unsafe { IOServiceMatching(c"IOAccelerator".as_ptr()) };
+    if matching.is_null() {
+        return Vec::new();
+    }
+    let mut iterator = 0u32;
+    // Takes ownership of the matching dictionary either way.
+    if unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) } != 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    loop {
+        let entry = unsafe { IOIteratorNext(iterator) };
+        if entry == 0 {
+            break;
+        }
+        let reading = macos_performance_of(entry);
+        unsafe { IOObjectRelease(entry) };
+        if let Some(reading) = reading {
+            out.push(reading);
+        }
+    }
+    unsafe { IOObjectRelease(iterator) };
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn macos_performance_of(entry: u32) -> Option<MacosPerf> {
+    let key = cf_create_string("PerformanceStatistics")?;
+    let stats =
+        unsafe { IORegistryEntryCreateCFProperty(entry, key, std::ptr::null(), 0) };
+    unsafe { CFRelease(key) };
+    if stats.is_null() {
+        return None;
+    }
+    let percent = |name: &str| {
+        cf_dict_f64(stats, name)
+            .filter(|v| v.is_finite())
+            .map(|v| v as f32)
+            .filter(|v| valid_percent(*v))
+    };
+    let reading = MacosPerf {
+        device: percent("Device Utilization %"),
+        engines: vec![
+            ("Renderer", percent("Renderer Utilization %")),
+            ("Tiler", percent("Tiler Utilization %")),
+        ],
+    };
+    unsafe { CFRelease(stats) };
+    Some(reading)
+}
+
+#[cfg(target_os = "macos")]
+fn cf_create_string(text: &str) -> Option<*const std::ffi::c_void> {
+    let c_text = std::ffi::CString::new(text).ok()?;
+    let created = unsafe {
+        CFStringCreateWithCString(
+            std::ptr::null(),
+            c_text.as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        )
+    };
+    (!created.is_null()).then_some(created)
+}
+
+#[cfg(target_os = "macos")]
+fn cf_dict_f64(dict: *const std::ffi::c_void, key: &str) -> Option<f64> {
+    let key = cf_create_string(key)?;
+    let value = unsafe { CFDictionaryGetValue(dict, key) };
+    unsafe { CFRelease(key) };
+    if value.is_null() {
+        return None;
+    }
+    let mut as_float = 0.0f64;
+    let float_ok = unsafe {
+        CFNumberGetValue(
+            value,
+            K_CF_NUMBER_FLOAT64,
+            std::ptr::addr_of_mut!(as_float).cast(),
+        )
+    };
+    if float_ok != 0 {
+        return Some(as_float);
+    }
+    let mut as_int = 0i64;
+    let int_ok = unsafe {
+        CFNumberGetValue(
+            value,
+            K_CF_NUMBER_SINT64,
+            std::ptr::addr_of_mut!(as_int).cast(),
+        )
+    };
+    (int_ok != 0).then_some(as_int as f64)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn displays_to_gpu_stats(text: &str) -> Vec<GpuStats> {
+    let Ok(root) = serde_json::from_str::<serde_json::Value>(text) else {
+        return Vec::new();
+    };
+    let Some(groups) = root
+        .get("SPDisplaysDataType")
+        .and_then(|v| v.as_array())
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for group in groups {
+        // Intel Macs nest adapters under `spdisplays_gpus`; Apple Silicon
+        // entries carry `sppci_model` at the top level instead.
+        let nested = group
+            .get("spdisplays_gpus")
+            .and_then(|v| v.as_array())
+            .filter(|a| !a.is_empty());
+        let adapters: Vec<&serde_json::Value> = match nested {
+            Some(list) => list.iter().collect(),
+            None => vec![group],
+        };
+        for adapter in adapters {
+            let text_of = |key: &str| {
+                adapter
+                    .get(key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or_default()
+            };
+            let name = {
+                let model = text_of("sppci_model");
+                if model.is_empty() {
+                    let named = text_of("_name");
+                    if named.is_empty() {
+                        "GPU".to_owned()
+                    } else {
+                        named.to_owned()
+                    }
+                } else {
+                    model.to_owned()
+                }
+            };
+            let index = out.len();
+            out.push(GpuStats {
+                info: Arc::new(GpuInfo {
+                    id: index.to_string(),
+                    name,
+                    dedicated_total: adapter
+                        .get("spdisplays_vram")
+                        .map(vram_bytes)
+                        .unwrap_or(0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// `spdisplays_vram` is a rounded string such as `"8 GB"` on Intel Macs;
+/// a JSON number is taken as bytes.
+#[cfg(any(target_os = "macos", test))]
+fn vram_bytes(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::String(s) => parse_vram_str(s),
+        serde_json::Value::Number(n) => n.as_u64().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_vram_str(text: &str) -> u64 {
+    let mut parts = text.split_whitespace();
+    let Some(amount) = parts.next().and_then(|s| s.parse::<f64>().ok()) else {
+        return 0;
+    };
+    if !amount.is_finite() || amount <= 0.0 {
+        return 0;
+    }
+    let unit = parts.next().unwrap_or("").to_ascii_uppercase();
+    let factor: f64 = if unit.starts_with("TB") {
+        1024.0_f64.powi(4)
+    } else if unit.starts_with("GB") {
+        1024.0_f64.powi(3)
+    } else if unit.starts_with("MB") {
+        1024.0_f64.powi(2)
+    } else if unit.starts_with("KB") {
+        1024.0
+    } else {
+        return 0;
+    };
+    (amount * factor) as u64
+}
+
+#[cfg(test)]
+mod macos_tests {
+    use super::{displays_to_gpu_stats, parse_vram_str};
+
+    #[test]
+    fn vram_strings_parse_to_bytes() {
+        assert_eq!(parse_vram_str("8 GB"), 8 * 1024 * 1024 * 1024);
+        assert_eq!(parse_vram_str("1536 MB"), 1536 * 1024 * 1024);
+        assert_eq!(parse_vram_str("512 MB"), 512 * 1024 * 1024);
+        assert_eq!(parse_vram_str(""), 0);
+        assert_eq!(parse_vram_str("unknown"), 0);
+    }
+
+    #[test]
+    fn apple_silicon_shape_reads_model_without_vram() {
+        let text = r#"{"SPDisplaysDataType":[{"_name":"Apple M4","sppci_model":"Apple M4","spdisplays_metal4":"x"}]}"#;
+        let stats = displays_to_gpu_stats(text);
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].info.name, "Apple M4");
+        assert_eq!(stats[0].info.dedicated_total, 0);
+        assert_eq!(stats[0].info.id, "0");
+    }
+
+    #[test]
+    fn nested_intel_shape_reads_each_adapter_and_vram() {
+        let text = r#"{"SPDisplaysDataType":[{"_name":"Intel Iris","spdisplays_gpus":[{"_name":"IntelIris","sppci_model":"Intel HD Graphics 530","spdisplays_vram":"1536 MB"},{"_name":"Radeon","sppci_model":"AMD Radeon Pro 560","spdisplays_vram":"4 GB"}]}]}"#;
+        let stats = displays_to_gpu_stats(text);
+        assert_eq!(stats.len(), 2);
+        assert_eq!(stats[0].info.name, "Intel HD Graphics 530");
+        assert_eq!(stats[0].info.dedicated_total, 1536 * 1024 * 1024);
+        assert_eq!(stats[1].info.name, "AMD Radeon Pro 560");
+        assert_eq!(stats[1].info.dedicated_total, 4 * 1024 * 1024 * 1024);
+        assert_eq!(stats[1].info.id, "1");
+    }
+
+    #[test]
+    fn malformed_profiler_output_yields_no_adapters() {
+        assert!(displays_to_gpu_stats("not json").is_empty());
+        assert!(displays_to_gpu_stats("{}").is_empty());
+    }
+
+    #[test]
+    fn device_util_wins_and_invalid_percents_stay_unknown() {
+        use super::macos_device_util;
+        // The M4 shape: device percent present alongside its parts.
+        assert_eq!(macos_device_util(Some(3.0), &[Some(3.0), Some(0.0)]), Some(3.0));
+        // No device percent: the busiest part stands in.
+        assert_eq!(macos_device_util(None, &[Some(1.0), Some(7.5)]), Some(7.5));
+        // Out-of-range and non-finite readings are not measurements.
+        assert_eq!(macos_device_util(Some(101.0), &[Some(f32::NAN)]), None);
+        assert_eq!(macos_device_util(None, &[]), None);
+        assert_eq!(macos_device_util(Some(0.0), &[Some(-1.0)]), Some(0.0));
     }
 }

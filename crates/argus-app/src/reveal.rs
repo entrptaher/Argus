@@ -122,7 +122,40 @@ fn helper_path(mut args: impl Iterator<Item = OsString>) -> Option<Option<String
     })
 }
 
-#[cfg(not(windows))]
+/// macOS: `/usr/bin/open -R <path>` opens the folder with the file
+/// selected, in the user's default file manager. Spawn failures come
+/// back as the `io::Error` for the host to word (`os_message`).
+#[cfg(target_os = "macos")]
+pub fn reveal(path: &str) -> std::io::Result<()> {
+    std::process::Command::new("/usr/bin/open")
+        .args(["-R", path])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+/// Linux: no portal "show item" exists; open the containing folder
+/// (or the folder itself) with the default file manager.
+#[cfg(target_os = "linux")]
+pub fn reveal(path: &str) -> std::io::Result<()> {
+    let target = std::path::Path::new(path);
+    let dir = if target.is_dir() {
+        target
+    } else {
+        target.parent().unwrap_or(target)
+    };
+    std::process::Command::new("/usr/bin/xdg-open")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(not(any(windows, unix)))]
 pub fn reveal(_path: &str) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }

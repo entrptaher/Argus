@@ -3,21 +3,23 @@
 
 use std::io;
 use std::path::PathBuf;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 use std::sync::Arc;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::mpsc::{self, Sender};
 use std::time::Duration;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 use std::time::Instant;
 
 use crate::channel::Channel;
 #[cfg(windows)]
 use argus_core::Collector;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use argus_core::collector::Collector;
 use argus_core::Snapshot;
 use argus_core::history;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 use argus_core::history::HistoryRecorder;
 #[cfg(windows)]
 use argus_core::power::PowerTracker;
@@ -26,14 +28,14 @@ use argus_core::watch::{WatchAction, WatchError, WatchRecorder, WatchView};
 use argus_service::{DiskClient, NetworkClient, RuleRunner, SensorClient};
 
 /// Shortest window over which CPU percentages are still meaningful.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const MIN_SAMPLE_GAP: Duration = Duration::from_millis(250);
 /// Cadence while the window is minimized or in the tray until the settings
 /// say otherwise: history and the process rules keep going, and the first
 /// frame after showing is fresh, at a fraction of the cost.
 pub const BACKGROUND_INTERVAL: Duration = Duration::from_secs(5);
 /// Cadence while the view is paused, for history and the rules.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 const PAUSED_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_INTERVAL: Duration = Duration::from_millis(1000);
 
@@ -51,7 +53,7 @@ type Probe = Box<dyn Fn() -> WindowState + Send>;
 /// Publish an action's refresh once a native process query that started after
 /// it is accepted. Cached rows and late pre-action replies
 /// must not consume it, even when their enclosing snapshot is newly built.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn publish_refresh(pending: &mut Option<Instant>, observed: Option<Instant>) -> bool {
     let Some(requested) = *pending else {
         return false;
@@ -81,6 +83,10 @@ pub enum Control {
         fill: bool,
     },
     SetPaused(bool),
+    /// The process rules. Windows applies them through the host's
+    /// `RuleRunner`; the macOS sampler stores them and applies them
+    /// itself after each sample.
+    SetRules(Vec<argus_core::rules::ProcessRule>),
     /// Take a sample now (e.g. right after ending a process, or on show).
     Refresh,
     /// Tells what the window is currently doing.
@@ -101,25 +107,25 @@ pub enum Control {
     ),
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn maintenance_due(previous: Option<(i64, Instant)>, day: i64, now: Instant) -> bool {
     previous.is_none_or(|(old, time)| {
         old != day || now.saturating_duration_since(time) >= Duration::from_secs(3600)
     })
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 enum MaintenanceJob {
     Run(PathBuf, history::HistoryOptions, i64, i64, u64),
     Barrier(Sender<()>),
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 struct Maintenance {
     tx: Sender<MaintenanceJob>,
     dir: Option<PathBuf>,
     last: Option<(i64, Instant)>,
     generation: Arc<std::sync::atomic::AtomicU64>,
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 impl Maintenance {
     fn start() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -214,12 +220,12 @@ impl Maintenance {
         }
     }
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 type SuspendedWatch = Box<dyn FnOnce(PathBuf) -> Result<WatchRecorder, WatchError> + Send>;
 
 /// Tracks the sampler's process-observation writer and active history directory
 /// so superseded or paused directory commands can never reopen an old folder.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 #[derive(Default)]
 pub(crate) struct WatchSlot {
     watch: Option<WatchRecorder>,
@@ -228,7 +234,7 @@ pub(crate) struct WatchSlot {
     paused: bool,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 impl WatchSlot {
     pub(crate) fn set_active_dir(&mut self, dir: PathBuf) {
         self.active_dir = Some(dir);
@@ -285,7 +291,7 @@ impl WatchSlot {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     fn record_at_interval(
         &mut self,
         snapshot: &Snapshot,
@@ -302,8 +308,34 @@ pub struct Sampler {
     tx: Sender<Control>,
 }
 
+/// Rule statistics of the macOS sampler's own engine, mirrored from
+/// `RuleEngine::stats` after each apply (the Windows `RuleRunner`
+/// holds the same map on its worker). The host reads a clone through
+/// [`rule_stats_snapshot`].
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+static RULE_STATS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, argus_core::rules::RuleStats>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub fn rule_stats_snapshot() -> std::collections::HashMap<String, argus_core::rules::RuleStats> {
+    RULE_STATS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn store_rule_stats(stats: std::collections::HashMap<String, argus_core::rules::RuleStats>) {
+    *RULE_STATS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = stats;
+}
+
 /// When the sampling thread samples: the next timed tick, and the last sample.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 struct Schedule {
     next_tick: Instant,
     last_sample: Instant,
@@ -313,7 +345,7 @@ struct Schedule {
     first_sample: bool,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 impl Schedule {
     fn new(now: Instant, period: Duration) -> Self {
         Self {
@@ -393,7 +425,7 @@ impl Schedule {
 
 /// How often to sample: the chosen interval while shown, the background ones
 /// while minimized or in the tray, and no faster than every 5 s while paused.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
 fn cadence(
     state: WindowState,
     paused: bool,
@@ -462,6 +494,9 @@ impl Sampler {
                     let received = rx.recv_timeout(schedule.wait(Instant::now()));
                     let state = window.as_ref().map_or(WindowState::Shown, |probe| probe());
                     let forced = match received {
+                        // Rules arrive through the host's RuleRunner on
+                        // Windows; the sampler only observes snapshots.
+                        Ok(Control::SetRules(_)) => continue,
                         Ok(Control::SetKernelSensors(enabled)) => {
                             kernel_sensors = enabled;
                             if !enabled {
@@ -624,6 +659,235 @@ impl Sampler {
         Self { tx }
     }
 
+    /// macOS/Linux sampling thread: the same control channel, cadence
+    /// schedule, history recorder, watch slot and maintenance worker as
+    /// the Windows thread above, but no privileged-service clients
+    /// (none exist on macOS/Linux) and no power tracker. Process rules
+    /// arrive over `Control::SetRules` and are applied here after each
+    /// sample with
+    /// the shared rule engine; the engine's counts are mirrored into
+    /// `RULE_STATS` for the host's `RuleRunner::stats` to read.
+    /// A kernel-sensor control is logged once and otherwise ignored; it is
+    /// never reported as applied.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn spawn(make_collector: impl FnOnce() -> Collector + Send + 'static) -> Self {
+        let (tx, rx) = mpsc::channel::<Control>();
+        std::thread::Builder::new()
+            .name("argus-sampler".into())
+            .spawn(move || {
+                let mut collector = make_collector();
+                let mut extra_counters = argus_core::ExtraCounters::Off;
+                let mut subscriber: Option<Channel<Snapshot>> = None;
+                let mut window: Option<Probe> = None;
+                let mut history: Option<HistoryRecorder> = None;
+                let mut watch = WatchSlot::default();
+                let mut maintenance = Maintenance::start();
+                let mut history_options = history::HistoryOptions::default();
+                let mut interval = DEFAULT_INTERVAL;
+                let mut minimized = BACKGROUND_INTERVAL;
+                let mut tray = BACKGROUND_INTERVAL;
+                let mut paused = false;
+                let mut schedule = Schedule::new(Instant::now(), interval);
+                let mut last_cache_sweep = Instant::now();
+                let mut owed = None;
+                let mut kernel_sensors_reported = false;
+                let mut rule_engine = argus_core::rules::RuleEngine::default();
+
+                loop {
+                    let received = rx.recv_timeout(schedule.wait(Instant::now()));
+                    let state = window.as_ref().map_or(WindowState::Shown, |probe| probe());
+                    let forced = match received {
+                        Ok(Control::SetRules(rules)) => {
+                            rule_engine.set_rules(rules);
+                            rule_engine.reset_executor();
+                            store_rule_stats(rule_engine.stats());
+                            continue;
+                        }
+                        Ok(Control::SetKernelSensors(enabled)) => {
+                            if !kernel_sensors_reported {
+                                kernel_sensors_reported = true;
+                                #[cfg(target_os = "macos")]
+                                log::warn!(
+                                    "kernel sensor control unavailable on macOS (enabled={enabled}); ignoring"
+                                );
+                                #[cfg(target_os = "linux")]
+                                log::warn!(
+                                    "kernel sensor control unavailable on Linux (enabled={enabled}); ignoring"
+                                );
+                            }
+                            true
+                        }
+                        Ok(Control::SetExtraCounters { rows, fill }) => {
+                            let added = fill && rows.adds_to(&extra_counters);
+                            collector.set_extra_counters(rows.clone());
+                            extra_counters = rows;
+                            if !added {
+                                continue;
+                            }
+                            true
+                        }
+                        Ok(Control::Subscribe(ch)) => {
+                            subscriber = Some(ch);
+                            true
+                        }
+                        Ok(Control::SetInterval(d)) => {
+                            interval = d;
+                            schedule.restart(cadence(state, paused, interval, minimized, tray));
+                            continue;
+                        }
+                        Ok(Control::SetBackgroundIntervals {
+                            minimized: m,
+                            tray: t,
+                        }) => {
+                            (minimized, tray) = (m, t);
+                            schedule.restart(cadence(state, paused, interval, minimized, tray));
+                            continue;
+                        }
+                        Ok(Control::SetPaused(p)) => {
+                            paused = p;
+                            schedule.restart(cadence(state, paused, interval, minimized, tray));
+                            continue;
+                        }
+                        Ok(Control::Shutdown(reply)) => {
+                            drop(history);
+                            let _ = reply.send(());
+                            return;
+                        }
+                        Ok(Control::Refresh) => true,
+                        Ok(Control::SetWindowProbe(probe)) => {
+                            window = Some(probe);
+                            continue;
+                        }
+                        Ok(Control::SetHistoryOptions(dir, options)) => {
+                            history_options = options;
+                            if let Some(rec) = &mut history {
+                                rec.configure(options.recording);
+                            }
+                            watch.set_active_dir(dir.clone());
+                            maintenance.dir = Some(dir);
+                            maintenance.last = None;
+                            let ts = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_millis() as i64;
+                            maintenance.tick(options, ts, Instant::now(), history.as_ref());
+                            continue;
+                        }
+                        Ok(Control::PauseHistory(reply)) => {
+                            drop(history.take());
+                            watch.pause();
+                            maintenance.dir = None;
+                            maintenance.barrier(reply);
+                            continue;
+                        }
+                        Ok(Control::ResumeWatch {
+                            dir,
+                            keep_observation,
+                        }) => {
+                            watch.resume(dir, keep_observation);
+                            continue;
+                        }
+                        Ok(Control::SetHistoryDir(dir)) => {
+                            if let Some(active) = &dir {
+                                watch.set_active_dir(active.clone());
+                            }
+                            if history.as_ref().map(HistoryRecorder::directory) != dir.as_deref() {
+                                if let Some(mut recorder) = history.take() {
+                                    recorder.stop(dir.is_none());
+                                }
+                                history = dir.map(|p| {
+                                    let mut rec = HistoryRecorder::start(p);
+                                    rec.configure(history_options.recording);
+                                    rec
+                                });
+                            }
+                            continue;
+                        }
+                        Ok(Control::Watch(dir, action, reply)) => {
+                            let _ = reply.send(watch.action(dir, action));
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Timeout) => false,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+
+                    // The cadence of what the window is doing now.
+                    let period = cadence(state, paused, interval, minimized, tray);
+                    let now = Instant::now();
+                    if !forced {
+                        schedule.tick(now, period);
+                    }
+                    if subscriber.is_none() {
+                        continue;
+                    }
+                    if forced {
+                        owed = Some(now);
+                    }
+                    if forced && !schedule.demand(now, period) {
+                        schedule.owe();
+                        continue;
+                    }
+
+                    let stale_after = schedule.taken(now, forced, period);
+                    collector.set_background(state != WindowState::Shown);
+                    let snapshot = collector.sample();
+                    // Process rules, mirroring the Windows RuleRunner:
+                    // the shared engine checks each new instance once
+                    // (and every running one again after a rules
+                    // change) and executes through the local actions.
+                    // Efficiency mode has no macOS equivalent, so its
+                    // unsupported result does not block the priority.
+                    rule_engine.apply_with(
+                        snapshot
+                            .processes
+                            .iter()
+                            .map(|p| (p.pid, p.create_time, p.name.as_ref())),
+                        |rule, pid, created| {
+                            if let Some(on) = rule.efficiency
+                                && let Err(error) =
+                                    argus_core::actions::set_efficiency_mode(pid, created, on)
+                                && error != argus_core::actions::ActionError::UnsupportedPlatform
+                            {
+                                return Err(error);
+                            }
+                            if let Some(priority) = rule.priority {
+                                argus_core::actions::set_priority(pid, created, priority)
+                                    .map(|_| ())?;
+                            }
+                            Ok(())
+                        },
+                    );
+                    store_rule_stats(rule_engine.stats());
+                    if let Some(recorder) = &mut history {
+                        recorder.record(&snapshot);
+                    }
+                    maintenance.tick(history_options, snapshot.timestamp, now, history.as_ref());
+                    if now.saturating_duration_since(last_cache_sweep) >= Duration::from_secs(15) {
+                        last_cache_sweep = now;
+                        history::sweep_index_cache();
+                        argus_core::services::sweep_caches();
+                    }
+                    if watch.record_at_interval(&snapshot, stale_after).is_err() {
+                        argus_core::diagnostics::warn(
+                            "process observation",
+                            "recording interrupted",
+                        );
+                    }
+                    // A paused view stays as it is, except right after an action.
+                    let send =
+                        publish_refresh(&mut owed, collector.process_sample_started()) || !paused;
+                    if let Some(ch) = &subscriber
+                        && send
+                        && ch.send(snapshot).is_err()
+                    {
+                        subscriber = None;
+                    }
+                }
+            })
+            .expect("spawn sampler thread");
+        Self { tx }
+    }
+
     pub fn shutdown(&self) {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Control::Shutdown(tx)).is_ok() {
@@ -718,6 +982,22 @@ impl StorageController {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn rule_stats_snapshot_round_trips_the_stored_engine_counts() {
+        let mut stats = std::collections::HashMap::new();
+        stats.insert(
+            "rule-1".to_owned(),
+            argus_core::rules::RuleStats {
+                applied: 2,
+                denied: 1,
+                failed: 0,
+            },
+        );
+        store_rule_stats(stats.clone());
+        assert_eq!(rule_stats_snapshot(), stats);
+    }
 
     #[test]
     fn shutdown_returns_while_a_worker_still_holds_the_request() {

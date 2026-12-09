@@ -4,6 +4,16 @@ use super::*;
 use crate::frontend::recorder;
 use crate::frontend::widgets::Tone;
 
+/// A sheet chord as this platform writes it: the secondary modifier is Cmd
+/// on macOS and Delete is ⌫ there. Alt is named by `recorder::key_label`.
+fn platform_chord(chord: &str) -> String {
+    if cfg!(target_os = "macos") {
+        chord.replace("Ctrl", "Cmd").replace("Delete", "⌫")
+    } else {
+        chord.to_owned()
+    }
+}
+
 impl Desktop {
     // ---- Keyboard shortcuts sheet ------------------------
 
@@ -169,7 +179,7 @@ impl Desktop {
                 card(
                     glyph,
                     label(title),
-                    self.shortcut_keys(keys),
+                    self.shortcut_keys(&platform_chord(keys)),
                     label(body),
                     None,
                 )
@@ -223,7 +233,10 @@ impl Desktop {
                             .truncate()
                             .child(label(&format!("shell.page.{page}"))),
                     )
-                    .child(self.shortcut_keys(&format!("Ctrl+{}", index + 1)))
+                    .child(self.shortcut_keys(&platform_chord(&format!(
+                        "Ctrl+{}",
+                        index + 1
+                    ))))
             }));
         type Group<'a> = (&'a str, &'a str, &'a str, &'a [(&'a str, &'a str)]);
         let groups: [Group; 3] = [
@@ -351,7 +364,9 @@ impl Desktop {
                             .font_weight(theme::LABEL_WEIGHT)
                             .child(label("settings.shortcuts.navigation")),
                     )
-                    .child(self.shortcut_keys(&format!("Ctrl+1–{}", PAGES.len()))),
+                    .child(
+                        self.shortcut_keys(&platform_chord(&format!("Ctrl+1–{}", PAGES.len()))),
+                    ),
             )
             .child(div().mb(px(12.)).child(pages))
             .child(
@@ -362,7 +377,7 @@ impl Desktop {
                     .gap(px(10.))
                     .text_size(theme::font(12.))
                     .text_color(p.muted)
-                    .child(self.shortcut_keys("Ctrl+Tab / Ctrl+Shift+Tab"))
+                    .child(self.shortcut_keys(&platform_chord("Ctrl+Tab / Ctrl+Shift+Tab")))
                     .child(label("settings.shortcuts.cyclePages")),
             );
         for (key, glyph, title, items) in groups {
@@ -438,7 +453,7 @@ impl Desktop {
                                         .child(if keys.starts_with("settings.") {
                                             self.shortcut_gesture(&label(keys))
                                         } else {
-                                            self.shortcut_keys(keys)
+                                            self.shortcut_keys(&platform_chord(keys))
                                         })
                                 })),
                         )
@@ -446,17 +461,20 @@ impl Desktop {
             );
         }
         body = body
-            .child(
-                div()
-                    .mt(px(12.))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .text_size(theme::font(12.))
-                    .text_color(p.muted)
-                    .child(self.shortcut_keys("Ctrl+Shift+Esc"))
-                    .child(label("settings.shortcuts.taskManager")),
-            )
+            // The Windows task-manager shortcut, meaningless on macOS.
+            .when(!cfg!(target_os = "macos"), |d| {
+                d.child(
+                    div()
+                        .mt(px(12.))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .text_size(theme::font(12.))
+                        .text_color(p.muted)
+                        .child(self.shortcut_keys("Ctrl+Shift+Esc"))
+                        .child(label("settings.shortcuts.taskManager")),
+                )
+            })
             .child(
                 div()
                     .mt(px(12.))

@@ -83,7 +83,9 @@ impl Desktop {
                 }
             }
             "threads" => theme::count(f64::from(sys.thread_count)),
-            "handles" => theme::count(f64::from(sys.handle_count)),
+            // Handle counts come from a Windows kernel counter; on macOS
+            // they have no source, so the figure stays empty there.
+            "handles" if cfg!(windows) => theme::count(f64::from(sys.handle_count)),
             _ => String::new(),
         }
     }

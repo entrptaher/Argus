@@ -5,6 +5,8 @@ mod update_reader;
 use super::*;
 use crate::updater::{ReleaseEntry, UpdatePhase, UpdateStatus};
 use widgets::{Handler, ToastKind};
+#[cfg(not(windows))]
+use crate::service as argus_service;
 
 /// Figures that keep their width (`tnum`).
 fn tabular() -> FontFeatures {
