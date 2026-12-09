@@ -1408,9 +1408,14 @@ pub(crate) use volume_probe::volume_map_bounded;
 // the `IOBlockStorageDriver` service's `Statistics` dictionary
 // (`Bytes (Read)` / `Bytes (Write)` cumulative counters, verified live
 // on an M4 under macOS 27); the driver is matched to a BSD disk through
-// its whole-disk `IOMedia` child (`BSD Name` / `BSD Unit`). Response
-// time stays unknown (None): the `Total Time (...)` statistics' units
-// are not verified. The drive's own SMART verdict (`SMARTStatus`, a
+// its whole-disk `IOMedia` child (`BSD Name` / `BSD Unit`). The
+// `Total Time (...)` statistics are nanoseconds, verified empirically
+// (`examples/macos_disklatency_probe.rs`): under saturated sync-write
+// load their delta gives a plausible per-operation latency while the
+// microsecond reading is off by 1000x, and lifetime averages agree.
+// `active` sums both directions over the interval (clamped to 100%;
+// queued operations overlap, so the raw sum can exceed the wall time)
+// and `response_ms` is the operations-weighted mean latency.
 // top-level diskutil key: "Verified" / "Failing") is read into
 // `DiskInfo::smart_failed` during the same enumeration, and an NVMe
 // SMART log `TEMPERATURE` (kelvin, nested under
@@ -1428,10 +1433,10 @@ pub(crate) struct DiskTracker {
     /// SMART-log temperature (°C) per disk index, from the last rescan.
     temperatures: std::collections::HashMap<u32, f32>,
     refreshed_at: Option<std::time::Instant>,
-    /// Previous cumulative (read, write) bytes per BSD disk name.
-    /// A disk absent here reports unknown rates this sample, exactly
-    /// like the Windows tracker's first sample (`prev: None`).
-    prev_counters: std::collections::HashMap<String, (u64, u64)>,
+    /// Previous cumulative counters per BSD disk name. A disk absent
+    /// here reports unknown rates this sample, exactly like the
+    /// Windows tracker's first sample (`prev: None`).
+    prev_counters: std::collections::HashMap<String, MacDiskCounters>,
     prev_at: Option<std::time::Instant>,
 }
 
@@ -1469,7 +1474,7 @@ impl DiskTracker {
             .map(|at| now.duration_since(at).as_secs_f64())
             .filter(|s| *s > 0.0);
         let current = macos_disk_counters();
-        let mut next_prev: std::collections::HashMap<String, (u64, u64)> =
+        let mut next_prev: std::collections::HashMap<String, MacDiskCounters> =
             std::collections::HashMap::new();
         let mut out = Vec::with_capacity(self.infos.len());
         for info in &self.infos {
@@ -1499,8 +1504,10 @@ impl DiskTracker {
                     // Per-counter reset rule: a decreased counter is
                     // unknown (None) for this interval, never negative;
                     // the other counter keeps its own rate.
-                    stats.read = macos_byte_rate(prev.0, counters.0, s);
-                    stats.write = macos_byte_rate(prev.1, counters.1, s);
+                    stats.read = macos_byte_rate(prev.read, counters.read, s);
+                    stats.write = macos_byte_rate(prev.write, counters.write, s);
+                    (stats.active, stats.response_ms) =
+                        macos_active_response(prev, &counters, s);
                 }
                 next_prev.insert(key.to_owned(), counters);
             }
@@ -1527,6 +1534,65 @@ fn macos_byte_rate(prev: u64, now: u64, secs: f64) -> Option<u64> {
     }
     let value = (now - prev) as f64 / secs;
     (value.is_finite() && value >= 0.0 && value < u64::MAX as f64).then_some(value as u64)
+}
+
+/// Cumulative `IOBlockStorageDriver` `Statistics` counters for one
+/// disk. Byte counters are required for a reading at all; the
+/// operation and total-time counters are optional so a driver that
+/// publishes only bytes still reports throughput.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Clone, Copy)]
+struct MacDiskCounters {
+    read: u64,
+    write: u64,
+    read_ops: Option<u64>,
+    write_ops: Option<u64>,
+    /// `Total Time`, nanoseconds (empirically verified; see the
+    /// macOS collection note above).
+    read_total: Option<u64>,
+    write_total: Option<u64>,
+}
+
+/// (`active` %, `response_ms`) between two cumulative readings.
+/// `Total Time` is nanoseconds: summed over both directions it
+/// exceeds the wall time under queued load, so the percentage clamps
+/// at 100. Any counter that went backwards, or a missing total-time
+/// counter, makes the affected value unknown; the latency also needs
+/// both operation counters. No operations means a 0 ms response,
+/// as on Windows.
+#[cfg(any(target_os = "macos", test))]
+fn macos_active_response(
+    prev: &MacDiskCounters,
+    now: &MacDiskCounters,
+    secs: f64,
+) -> (Option<f32>, Option<f32>) {
+    let delta = |before: Option<u64>, after: Option<u64>| -> Option<u64> {
+        after?.checked_sub(before?)
+    };
+    if !(secs.is_finite() && secs > 0.0) {
+        return (None, None);
+    }
+    let Some(read_total) = delta(prev.read_total, now.read_total) else {
+        return (None, None);
+    };
+    let Some(write_total) = delta(prev.write_total, now.write_total) else {
+        return (None, None);
+    };
+    let total_ns = read_total as f64 + write_total as f64;
+    let active = (total_ns / (secs * 1e9) * 100.0).clamp(0.0, 100.0);
+    let active = active.is_finite().then_some(active as f32);
+    let response = delta(prev.read_ops, now.read_ops)
+        .zip(delta(prev.write_ops, now.write_ops))
+        .and_then(|(read_ops, write_ops)| {
+            let ops = read_ops + write_ops;
+            let latency = if ops == 0 {
+                0.0
+            } else {
+                total_ns / ops as f64 / 1e6
+            };
+            latency.is_finite().then_some(latency as f32)
+        });
+    (active, response)
 }
 
 // --- IOKit `IOBlockStorageDriver` statistics (hand FFI, no crates). ---
@@ -1600,12 +1666,12 @@ const MACOS_NUMBER_SINT64: i32 = 4;
 #[cfg(target_os = "macos")]
 const MACOS_NUMBER_FLOAT64: i32 = 6;
 
-/// Cumulative (read, write) bytes per BSD disk name from every
+/// Cumulative counters per BSD disk name from every
 /// `IOBlockStorageDriver` service. A driver whose statistics or
 /// whole-disk child's BSD name cannot be read contributes nothing;
 /// its disk then reports unknown rates (never a fabricated zero).
 #[cfg(target_os = "macos")]
-fn macos_disk_counters() -> std::collections::HashMap<String, (u64, u64)> {
+fn macos_disk_counters() -> std::collections::HashMap<String, MacDiskCounters> {
     let mut out = std::collections::HashMap::new();
     for service in macos_matching_services(c"IOBlockStorageDriver".as_ptr()) {
         let counters = macos_driver_counters(service);
@@ -1644,12 +1710,18 @@ fn macos_matching_services(class: *const std::ffi::c_char) -> Vec<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn macos_driver_counters(service: u32) -> Option<(u64, u64)> {
+fn macos_driver_counters(service: u32) -> Option<MacDiskCounters> {
     let stats = macos_property(service, "Statistics")?;
-    let read = macos_dict_u64(stats, "Bytes (Read)");
-    let write = macos_dict_u64(stats, "Bytes (Write)");
+    let counters = MacDiskCounters {
+        read: macos_dict_u64(stats, "Bytes (Read)")?,
+        write: macos_dict_u64(stats, "Bytes (Write)")?,
+        read_ops: macos_dict_u64(stats, "Operations (Read)"),
+        write_ops: macos_dict_u64(stats, "Operations (Write)"),
+        read_total: macos_dict_u64(stats, "Total Time (Read)"),
+        write_total: macos_dict_u64(stats, "Total Time (Write)"),
+    };
     unsafe { CFRelease(stats) };
-    Some((read?, write?))
+    Some(counters)
 }
 
 /// The whole-disk `IOMedia` child's BSD name; falls back to
@@ -2083,8 +2155,8 @@ fn protocol_bus(protocol: &str) -> &'static str {
 #[cfg(test)]
 mod macos_tests {
     use super::{
-        macos_smart_failed, macos_smart_temperature_c, macos_volumes_by_disk,
-        macos_whole_disk_of, protocol_bus, whole_disk_index,
+        MacDiskCounters, macos_active_response, macos_smart_failed, macos_smart_temperature_c,
+        macos_volumes_by_disk, macos_whole_disk_of, protocol_bus, whole_disk_index,
     };
 
     #[test]
@@ -2144,6 +2216,61 @@ mod macos_tests {
         assert_eq!(macos_smart_failed(Some("Failing")), Some(true));
         assert_eq!(macos_smart_failed(Some("Not Supported")), None);
         assert_eq!(macos_smart_failed(None), None);
+    }
+
+    #[test]
+    fn total_time_deltas_give_activity_and_latency_in_nanoseconds() {
+        let prev = MacDiskCounters {
+            read: 0,
+            write: 0,
+            read_ops: Some(100),
+            write_ops: Some(100),
+            read_total: Some(1_000_000_000),
+            write_total: Some(1_000_000_000),
+        };
+        // 0.25 s of total time in 1 s, over 100 operations: 25% active,
+        // 2.5 ms per operation.
+        let now = MacDiskCounters {
+            read_total: Some(1_250_000_000),
+            write_ops: Some(200),
+            ..MacDiskCounters { read_total: prev.read_total, ..prev }
+        };
+        let (active, response) = macos_active_response(&prev, &now, 1.0);
+        assert_eq!(active, Some(25.0));
+        assert_eq!(response, Some(2.5));
+
+        // Queued operations overlap: the summed total time passes the
+        // wall time and the percentage clamps at 100.
+        let saturated = MacDiskCounters {
+            read_total: Some(3_000_000_000),
+            write_total: Some(3_000_000_000),
+            ..prev
+        };
+        let (active, _) = macos_active_response(&prev, &saturated, 1.0);
+        assert_eq!(active, Some(100.0));
+
+        // No operations: a 0 ms response with a 0% activity.
+        let (active, response) = macos_active_response(&prev, &prev, 1.0);
+        assert_eq!(active, Some(0.0));
+        assert_eq!(response, Some(0.0));
+
+        // A counter that went backwards (reset) is unknown, and a
+        // missing operation counter keeps activity but not latency.
+        let reset = MacDiskCounters {
+            read_total: Some(0),
+            ..now
+        };
+        assert_eq!(macos_active_response(&prev, &reset, 1.0), (None, None));
+        let no_ops = MacDiskCounters {
+            read_ops: None,
+            write_ops: None,
+            ..now
+        };
+        assert_eq!(
+            macos_active_response(&prev, &no_ops, 1.0),
+            (Some(25.0), None)
+        );
+        assert_eq!(macos_active_response(&prev, &now, 0.0), (None, None));
     }
 
     #[test]

@@ -704,9 +704,12 @@ fn meter_power(
 
 /// macOS counterpart of the Windows sensor readers above: SMC die
 /// temperatures and fans plus IOReport power, all unprivileged user-space
-/// reads (see `super::smc_macos`). No per-core mapping is claimed: the SMC
-/// die keys do not name logical processors, so only the average CPU die
-/// temperature is reported, as the package temperature.
+/// reads (see `super::smc_macos`). No per-core temperature mapping is
+/// claimed: macmon records that which SMC keys are responsible for what
+/// is not known, so only the average CPU die temperature is reported, as
+/// the package temperature. Per-core frequencies do have a documented
+/// source (CPU Stats residencies weighted by the pmgr DVFS tables) and
+/// are reported per logical processor.
 #[cfg(target_os = "macos")]
 pub(crate) struct Sensors {
     smc: Option<super::smc_macos::Smc>,
@@ -753,6 +756,23 @@ impl Sensors {
             power.cores = reading.cores.or(power.cores);
             power.graphics = reading.graphics.or(power.graphics);
             power.memory = power.memory.or(reading.memory);
+            // Apple Silicon has no SMT: the logical processor is the
+            // physical core. Idle cores carry no frequency (None).
+            sensors.cores = reading
+                .core_freqs
+                .iter()
+                .filter_map(|c| {
+                    c.processor.map(|processor| super::CpuCoreSensors {
+                        core: processor,
+                        processor: u8::try_from(processor).unwrap_or(u8::MAX),
+                        clock_mhz: c.mhz.map(|mhz| mhz as f32),
+                        efficient: c.efficient,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            sensors.cores.sort_by_key(|c| (c.processor, c.core));
+            any |= sensors.cores.iter().any(|c| c.clock_mhz.is_some());
         }
         if any {
             sensors.state = super::SensorState::Ready;
@@ -889,6 +909,32 @@ impl super::Hardware {
         else {
             return;
         };
+        // macOS `cpu_info` carries no thread rows; logical processors are
+        // the cpuN indices the per-core sensor rows already use.
+        #[cfg(target_os = "macos")]
+        if self.cpu.threads.is_empty() {
+            let logical = self.cpu.logical as usize;
+            if logical == 0 || frame.cores.is_empty() {
+                return;
+            }
+            if self.core_mhz.len() != logical {
+                self.core_mhz.resize(logical, 0);
+            }
+            for core in &frame.cores {
+                if let Some(mhz) = core.clock_mhz.and_then(|v| valid_mhz(f64::from(v)))
+                    && let Some(slot) = self.core_mhz.get_mut(core.processor as usize)
+                    && *slot == 0
+                {
+                    *slot = mhz;
+                }
+            }
+            if self.core_mhz.iter().all(|mhz| *mhz > 0) {
+                self.cpu_mhz = self
+                    .cpu_mhz
+                    .or_else(|| clock_total(None, &self.core_mhz, self.cpu.logical));
+            }
+            return;
+        }
         let threads = &self.cpu.threads;
         if threads.is_empty()
             || frame.cores.is_empty()
@@ -1168,6 +1214,37 @@ mod tests {
         hw.supplement_cpu_clocks();
         assert_eq!(hw.core_mhz, [4000, 4000, 2600]);
         assert_eq!(hw.cpu_mhz, Some(3550));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_clocks_fill_by_logical_processor_without_thread_rows() {
+        use super::super::{CpuCoreSensors, CpuInfo, CpuSensors, Hardware, SensorState};
+        use std::sync::Arc;
+        let mut hw = Hardware {
+            cpu: Arc::new(CpuInfo {
+                logical: 3,
+                cores: 3,
+                ..Default::default()
+            }),
+            cpu_sensors: Some(CpuSensors {
+                state: SensorState::Ready,
+                cores: vec![
+                    CpuCoreSensors { core: 2, processor: 2, clock_mhz: Some(4500.), ..Default::default() },
+                    CpuCoreSensors { core: 0, processor: 0, clock_mhz: Some(600.), efficient: true, ..Default::default() },
+                    CpuCoreSensors { core: 1, processor: 1, clock_mhz: None, efficient: true, ..Default::default() },
+                ],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        hw.supplement_cpu_clocks();
+        assert_eq!(hw.core_mhz, [600, 0, 4500]);
+        assert_eq!(hw.cpu_mhz, None);
+        hw.cpu_sensors.as_mut().unwrap().cores[2].clock_mhz = Some(900.);
+        hw.supplement_cpu_clocks();
+        assert_eq!(hw.core_mhz, [600, 900, 4500]);
+        assert_eq!(hw.cpu_mhz, Some(2000));
     }
 
     #[test]

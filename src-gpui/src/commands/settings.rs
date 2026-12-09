@@ -122,6 +122,17 @@ pub fn apply_administrator_mode(app: &Host) -> Result<(), String> {
     crate::admin::apply_mode(app)
 }
 
+/// System Settings pane for approving background items (macOS Login
+/// Items); the button that opens it exists only there.
+const LOGIN_ITEMS_SETTINGS_URL: &str =
+    "x-apple.systempreferences:com.apple.LoginItems-Settings.extension";
+
+/// Opens the Login Items pane so a helper at `RequiresApproval` can be
+/// approved there.
+pub fn open_helper_approval_settings() -> Result<(), String> {
+    crate::shell::open_url(LOGIN_ITEMS_SETTINGS_URL)
+}
+
 /// Records that the onboarding of `version` was completed or skipped.
 pub fn complete_onboarding(app: &Host, version: u32) -> Result<SettingsView, String> {
     app_commands::complete_onboarding(app.settings(), version)?;

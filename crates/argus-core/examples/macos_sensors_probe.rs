@@ -29,6 +29,56 @@ fn main() {
     watts("Memory", report.memory_power_w);
     watts("Package", report.package_power_w);
     watts("System (SMC total)", report.sys_power_w);
+    if report.clpc_channels.is_empty() {
+        println!("CLPC channels: none synthesized (no AppleCLPC bundle with a known macOS 27 mapping)");
+    } else {
+        for channel in &report.clpc_channels {
+            println!("CLPC subscribed: {channel}");
+        }
+    }
+    println!("DVFS efficiency tier (MHz): {:?}", report.freq_tables.0);
+    println!("DVFS performance tier (MHz): {:?}", report.freq_tables.1);
+    println!("cpuN cluster order: {:?}", report.cluster_types);
+    println!("CPU Stats delta state order: {:?}", report.freq_state_names);
+    let mut core_freqs = report.core_freqs.clone();
+    core_freqs.sort_by(|a, b| a.channel.cmp(&b.channel));
+    for core in &core_freqs {
+        match core.mhz {
+            Some(mhz) => println!(
+                "core freq {}: processor={:?} efficient={} {mhz} MHz",
+                core.channel, core.processor, core.efficient
+            ),
+            None => println!(
+                "core freq {}: UNKNOWN (idle or no active residency) processor={:?} efficient={}",
+                core.channel, core.processor, core.efficient
+            ),
+        }
+    }
+    let known: Vec<u32> = report.core_freqs.iter().filter_map(|c| c.mhz).collect();
+    if known.is_empty() {
+        println!("CPU frequency: UNKNOWN (no active residency in any CPU Stats core channel)");
+    } else {
+        let avg = known.iter().sum::<u32>() / known.len() as u32;
+        println!("CPU frequency average over {} active cores: {avg} MHz", known.len());
+    }
+    // Absence evidence: every group the kernel reports, then the power
+    // and frequency groups in full.
+    let mut groups: Vec<&str> = report.channels.iter().map(|c| c.group.as_str()).collect();
+    groups.sort_unstable();
+    groups.dedup();
+    println!("IOReport groups ({} channels): {}", report.channels.len(), groups.join(", "));
+    for c in &report.channels {
+        let relevant = matches!(c.group.as_str(), "Energy Model" | "CLPC")
+            || (c.group == "CPU Stats" && c.subgroup == "CPU Core Performance States")
+            || (c.group == "GPU Stats" && c.subgroup == "GPU Performance States")
+            || (c.group.starts_with("PMP") && c.subgroup == "Energy");
+        if relevant {
+            println!(
+                "channel: group={} subgroup={} name={} unit={} states={:?}",
+                c.group, c.subgroup, c.channel, c.unit, c.states
+            );
+        }
+    }
 
     let mut failures = 0;
     let cpu_ok = report
@@ -60,7 +110,7 @@ fn main() {
     let mut tracker = HardwareTracker::new();
     let _ = <HardwareTracker as HardwareSource>::sample(&mut tracker, &[]);
     std::thread::sleep(std::time::Duration::from_millis(700));
-    let hw = <HardwareTracker as HardwareSource>::sample(&mut tracker, &[]);
+    let mut hw = <HardwareTracker as HardwareSource>::sample(&mut tracker, &[]);
     match &hw.cpu_sensors {
         Some(s) => {
             println!(
@@ -90,6 +140,17 @@ fn main() {
         "model power: package={:?} cores={:?} graphics={:?} memory={:?}",
         hw.power.package, hw.power.cores, hw.power.graphics, hw.power.memory
     );
+    if let Some(sensors) = &hw.cpu_sensors {
+        for core in &sensors.cores {
+            println!(
+                "model core: processor={} core={} efficient={} clock_mhz={:?}",
+                core.processor, core.core, core.efficient, core.clock_mhz
+            );
+        }
+        println!("model core_temperatures: {:?}", sensors.core_temperatures);
+    }
+    hw.supplement_cpu_clocks();
+    println!("model clock: cpu_mhz={:?} core_mhz={:?}", hw.cpu_mhz, hw.core_mhz);
 
     if failures > 0 {
         println!("RESULT: FAIL ({failures} checks failed)");

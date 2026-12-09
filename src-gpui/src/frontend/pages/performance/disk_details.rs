@@ -279,12 +279,66 @@ impl Desktop {
                     None => "unsupported",
                 }
             ));
+            // Fallback where the details read has no health log (the macOS
+            // stub returns a default DiskDetails): the snapshot's own SMART
+            // verdict and temperature, when the drive reported them. On
+            // Windows the snapshot verdict is always None, so this adds
+            // nothing there.
+            let p = self.nav.palette;
+            let mut lines = Vec::new();
+            if let Some(failed) = disk.info.smart_failed {
+                let condition = if failed {
+                    Condition::Bad
+                } else {
+                    Condition::Good
+                };
+                lines.push(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .size(px(10.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(condition.color(p)),
+                        )
+                        .child(label(&format!(
+                            "performance.disk.status.{}",
+                            condition.key()
+                        )))
+                        .into_any_element(),
+                );
+            }
+            if let Some(celsius) = disk.temperature.map(f64::from).filter(|v| *v != 0.) {
+                lines.push(
+                    div()
+                        .child(format!(
+                            "{}: {} °C",
+                            label("common.resource.temperature"),
+                            celsius.round()
+                        ))
+                        .into_any_element(),
+                );
+            }
+            let body = if lines.is_empty() {
+                self.disk_note(message, status)
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(lines)
+                    .child(self.disk_note(message, status))
+                    .into_any_element()
+            };
             cards.push(self.card(
                 label("performance.disk.health"),
                 None,
                 read_at.take(),
                 false,
-                self.disk_note(message, status),
+                body,
             ));
         }
         cards.push(self.disk_device(details, index, width, window, cx));

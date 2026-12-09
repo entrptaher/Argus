@@ -177,10 +177,11 @@ impl Desktop {
             window.request_animation_frame();
         }
         let tray = self.tray_cards(window, cx);
-        // The desktop and taskbar monitors are on-screen parts of Windows;
-        // on macOS neither exists, so their sections are not built at all.
+        // The taskbar monitor is an on-screen part of Windows and stays
+        // absent on macOS; the desktop monitor is a window of its own
+        // there too (`shell::desk` on macOS), so its section is built.
         let (desktop, taskbar, taskbar_overlays) = if cfg!(target_os = "macos") {
-            (Vec::new(), Vec::new(), Vec::new())
+            (self.desktop_cards(window, cx), Vec::new(), Vec::new())
         } else {
             let desktop = self.desktop_cards(window, cx);
             let (taskbar, taskbar_overlays) = self.taskbar_cards(window, cx);
@@ -229,7 +230,7 @@ impl Desktop {
             section("planned", planned, Vec::new()),
         ];
         if cfg!(target_os = "macos") {
-            sections.retain(|section| !matches!(section.entry.key, "desktop" | "taskbar"));
+            sections.retain(|section| section.entry.key != "taskbar");
         }
         self.section_page(
             "components",
@@ -253,9 +254,7 @@ impl Desktop {
         let visible: Vec<&'static str> = SECTIONS
             .iter()
             .copied()
-            .filter(|key| {
-                !(cfg!(target_os = "macos") && matches!(*key, "desktop" | "taskbar"))
-            })
+            .filter(|key| !(cfg!(target_os = "macos") && *key == "taskbar"))
             .collect();
         if let Some(index) = visible.iter().position(|key| *key == section) {
             self.nav.components_rail.open_at(index);

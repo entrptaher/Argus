@@ -202,6 +202,21 @@ impl Desktop {
                 }),
             ),
         ];
+        // The drive's own SMART verdict from the snapshot (macOS fills it;
+        // Windows leaves it None and reports health through DiskDetails).
+        if let Some(failed) = info.smart_failed {
+            rows.push((
+                label("performance.disk.health"),
+                div()
+                    .text_color(if failed { p.danger } else { p.network })
+                    .child(label(if failed {
+                        "performance.disk.status.bad"
+                    } else {
+                        "performance.disk.status.good"
+                    }))
+                    .into_any_element(),
+            ));
+        }
         if info.removable {
             rows.push((
                 label("performance.disk.removable"),

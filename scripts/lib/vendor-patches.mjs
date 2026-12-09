@@ -20,6 +20,7 @@ export const VENDORED = [
   // EXIF fixture stays, as the package's own source tests read it.
   { name: "gpui-pre", omit: [...PACKAGING, "benches/", "examples/"], keep: ["examples/image/exif-orientation-rotate-180.jpg"] },
   { name: "gpui-pre-windows", omit: PACKAGING },
+  { name: "gpui-pre-linux", omit: PACKAGING },
 ];
 
 /** Whether the vendored snapshot of `spec` keeps `path` (relative to the package root). */

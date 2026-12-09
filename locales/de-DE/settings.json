@@ -665,7 +665,9 @@
     "currentStandard": "Aktueller Prozess: Standardberechtigungen",
     "restart": "Argus startet nach dem Wechsel neu und behält Einstellungen und Verlauf bei.",
     "afterOnboarding": "Setzen Sie die Einrichtung nach der Autorisierung fort. Argus startet mit den ausgewählten Berechtigungen neu, wenn das Setup abgeschlossen ist.",
-    "standardAccount": "Dieses Konto hat keine Administratoridentität, daher ist der automatische Administratorstart nicht verfügbar. Der privilegierte Dienst kann unterstützte Verwaltungsaktionen ausführen."
+    "standardAccount": "Dieses Konto hat keine Administratoridentität, daher ist der automatische Administratorstart nicht verfügbar. Der privilegierte Dienst kann unterstützte Verwaltungsaktionen ausführen.",
+    "approval": "Der privilegierte Helfer wartet auf eine Genehmigung. Erlauben Sie Argus in den Systemeinstellungen unter Allgemein > Anmeldeobjekte und Erweiterungen und schalten Sie den Schalter dann erneut ein.",
+    "openApprovalSettings": "Anmeldeobjekte-Einstellungen öffnen"
   },
   "appearance": {
     "scaleTitle": "Oberflächenskalierung",

@@ -671,7 +671,9 @@
     "currentStandard": "Processo atual: permissões padrão",
     "restart": "O Argus será reiniciado após a alteração, mantendo configurações e histórico.",
     "afterOnboarding": "Após autorizar, continue o guia de boas-vindas. O Argus será reiniciado com as permissões selecionadas ao final.",
-    "standardAccount": "Esta conta não possui privilégios de administrador, portanto a inicialização automática como administrador não está disponível. O serviço privilegiado pode realizar as ações administrativas suportadas."
+    "standardAccount": "Esta conta não possui privilégios de administrador, portanto a inicialização automática como administrador não está disponível. O serviço privilegiado pode realizar as ações administrativas suportadas.",
+    "approval": "O auxiliar privilegiado está aguardando aprovação. Permita o Argus nos Ajustes do Sistema, em Geral > Itens de Início e Extensões, e ative a chave novamente.",
+    "openApprovalSettings": "Abrir ajustes de itens de início"
   },
   "appearance": {
     "scaleTitle": "Escala da interface",

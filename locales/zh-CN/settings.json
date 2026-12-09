@@ -647,7 +647,9 @@
     "currentStandard": "当前进程：普通权限",
     "restart": "切换后将重新启动 Argus，并保留设置与历史记录。",
     "afterOnboarding": "授权后可继续完成引导，结束引导时重新启动并应用权限。",
-    "standardAccount": "当前账户没有管理员身份，无法开启自动管理员运行。可使用特权服务执行受支持的管理操作。"
+    "standardAccount": "当前账户没有管理员身份，无法开启自动管理员运行。可使用特权服务执行受支持的管理操作。",
+    "approval": "特权辅助程序正在等待批准。请在系统设置的登录项与扩展中允许 Argus 的后台项目，批准后重新打开开关。",
+    "openApprovalSettings": "打开登录项设置"
   },
   "appearance": {
     "scaleTitle": "界面缩放",

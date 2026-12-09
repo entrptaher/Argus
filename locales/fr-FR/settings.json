@@ -671,7 +671,9 @@
     "currentStandard": "Processus actuel : autorisations standard",
     "restart": "Argus redémarre après la commutation, en conservant les paramètres et l’historique.",
     "afterOnboarding": "Après l’autorisation, vous pouvez poursuivre le guide. Argus redémarre avec les droits choisis à la fin du guide.",
-    "standardAccount": "Ce compte n’a pas d’identité d’administrateur, le démarrage automatique de l’administrateur n’est donc pas disponible. Le service privilégié peut effectuer des actions administratives prises en charge."
+    "standardAccount": "Ce compte n’a pas d’identité d’administrateur, le démarrage automatique de l’administrateur n’est donc pas disponible. Le service privilégié peut effectuer des actions administratives prises en charge.",
+    "approval": "L'assistant privilégié attend une approbation. Autorisez Argus dans les réglages système, sous Général > Éléments de connexion et extensions, puis réactivez le commutateur.",
+    "openApprovalSettings": "Ouvrir les réglages des éléments de connexion"
   },
   "appearance": {
     "scaleTitle": "Échelle de l’interface",

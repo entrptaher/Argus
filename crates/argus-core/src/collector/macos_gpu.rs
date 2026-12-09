@@ -10,12 +10,17 @@
 //! reported. The enumeration follows the live-verified walk in
 //! `examples/macos_gpu_probe.rs`.
 //!
-//! No per-client memory reading is used: a live dump of the
-//! `AppUsage` dictionaries (`examples/macos_gpuprocess_probe.rs`)
-//! found only `API`, `accumulatedGPUTime`, and `lastSubmittedTime`,
-//! no per-process memory key, and the `PerformanceStatistics`
-//! memory keys are device-wide, so `memory_available` stays
-//! `[false, false]` and `ProcessGpu` memory fields stay `None`.
+//! No per-client memory reading is used: an exhaustive live
+//! enumeration (`examples/macos_gpuprocess_probe.rs`, every property
+//! of the service and of every descendant via
+//! `IORegistryEntryCreateCFProperties`) found exactly four client
+//! keys — `AppUsage`, `CommandQueueCount`, `CommandQueueCountMax`,
+//! `IOUserClientCreator` — and `AppUsage` dictionaries carrying only
+//! `API`, `accumulatedGPUTime`, and `lastSubmittedTime`; the
+//! `PerformanceStatistics` memory keys (`Alloc system memory`,
+//! `In use system memory`, ...) are device-wide, so
+//! `memory_available` stays `[false, false]` and `ProcessGpu` memory
+//! fields stay `None`.
 //! There are no adapter LUIDs or per-engine names in this source
 //! either, so `unknown_adapters` is always empty and the engine
 //! fields of `ProcessGpu` stay empty; only `util` is filled.

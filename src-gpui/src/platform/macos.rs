@@ -344,6 +344,9 @@ pub(crate) mod objc {
     type SendRect = unsafe extern "C" fn(*mut c_void, *mut c_void) -> Rect;
     type SendVoidRectBool =
         unsafe extern "C" fn(*mut c_void, *mut c_void, Rect, bool);
+    type SendDouble = unsafe extern "C" fn(*mut c_void, *mut c_void) -> f64;
+    type SendVoidDouble = unsafe extern "C" fn(*mut c_void, *mut c_void, f64);
+    type SendVoidBool = unsafe extern "C" fn(*mut c_void, *mut c_void, bool);
 
     pub(crate) unsafe fn call_id(recv: *mut c_void, sel: &str) -> *mut c_void {
         if recv.is_null() {
@@ -451,6 +454,25 @@ pub(crate) mod objc {
         }
     }
 
+    pub(crate) unsafe fn call_double(recv: *mut c_void, sel: &str) -> f64 {
+        if recv.is_null() {
+            return 0.;
+        }
+        unsafe { send_as::<SendDouble>()(recv, selector(sel)) }
+    }
+
+    pub(crate) unsafe fn call_void_double(recv: *mut c_void, sel: &str, arg: f64) {
+        if !recv.is_null() {
+            unsafe { send_as::<SendVoidDouble>()(recv, selector(sel), arg) };
+        }
+    }
+
+    pub(crate) unsafe fn call_void_bool(recv: *mut c_void, sel: &str, arg: bool) {
+        if !recv.is_null() {
+            unsafe { send_as::<SendVoidBool>()(recv, selector(sel), arg) };
+        }
+    }
+
     /// An autoreleased `NSString` for `text`, or null. The caller must not
     /// release it; a retaining setter keeps it alive.
     pub(crate) unsafe fn string_utf8(text: &str) -> *mut c_void {
@@ -473,7 +495,7 @@ pub(crate) mod objc {
     }
 }
 
-fn ns_window_of(window: &Window) -> usize {
+pub(crate) fn ns_window_of(window: &Window) -> usize {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     // The trait call, qualified: the inherent `window_handle` is GPUI's.
     // The AppKit handle names the content view; its `window` is the

@@ -27,6 +27,7 @@ pub(crate) const BOUND_WINDOW: isize = 1;
 
 pub type Result<T> = anyhow::Result<T>;
 pub use argus_app::channel::Channel;
+pub use url::Url;
 pub struct Config {
     pub identifier: String,
 }

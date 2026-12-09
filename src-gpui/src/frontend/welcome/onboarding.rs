@@ -691,8 +691,9 @@ impl Desktop {
                     },
                     cx,
                 );
-                // The tray icon, taskbar and desktop monitors are Windows
-                // parts; on macOS this step keeps only its closing note.
+                // The tray icon and taskbar monitors are Windows parts;
+                // on macOS this step keeps the desktop monitor row (a
+                // window of its own there too) and its closing note.
                 body = body
                     .child(self.onboarding_heading("ComponentsIcon", "components"))
                     .when(!cfg!(target_os = "macos"), |d| {
@@ -720,26 +721,26 @@ impl Desktop {
                                 cx,
                             ),
                         ))
-                        .child(self.onboarding_row(
-                            label("components.desktop.title"),
-                            Some(label("onboarding.components.desktopHint")),
-                            self.setting_toggle(
-                                "onboarding-desktopMonitor",
-                                "components.desktop.title",
-                                settings.desktop_monitor.enabled,
-                                |enabled| {
-                                    crate::app_command::AppCommand::SetDesktopMonitor(
-                                        DesktopMonitorPatch {
-                                            enabled: Some(enabled),
-                                            ..Default::default()
-                                        },
-                                    )
-                                },
-                                window,
-                                cx,
-                            ),
-                        ))
                     })
+                    .child(self.onboarding_row(
+                        label("components.desktop.title"),
+                        Some(label("onboarding.components.desktopHint")),
+                        self.setting_toggle(
+                            "onboarding-desktopMonitor",
+                            "components.desktop.title",
+                            settings.desktop_monitor.enabled,
+                            |enabled| {
+                                crate::app_command::AppCommand::SetDesktopMonitor(
+                                    DesktopMonitorPatch {
+                                        enabled: Some(enabled),
+                                        ..Default::default()
+                                    },
+                                )
+                            },
+                            window,
+                            cx,
+                        ),
+                    ))
                     .child(self.onboarding_note(label("onboarding.components.more"), false));
             }
             "update" => {

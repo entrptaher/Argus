@@ -351,6 +351,10 @@ pub fn execute(host: &Host, command: AppCommand) -> Result<AppReply, HostActionE
             commands::open_sensor_driver_page()?;
             Ok(AppReply::Unit)
         }
+        AppCommand::OpenHelperApprovalSettings => {
+            commands::open_helper_approval_settings()?;
+            Ok(AppReply::Unit)
+        }
         AppCommand::OpenHomepage => {
             commands::open_homepage()?;
             Ok(AppReply::Unit)

@@ -1,14 +1,20 @@
 //! Non-Windows stand-in for the Windows shell integration (`shell.rs`).
 //!
-//! The taskbar monitor, the desktop monitor windows and native window
-//! hooks are Windows features and stay absent. On macOS the tray is a
-//! real `NSStatusItem` showing the CPU load, and the show/hide hotkey
-//! is a real Carbon registration (see the `hotkey` submodule); on
-//! Linux the tray and window show/hide are no-ops (see below) and the
-//! hotkey registers through X11.
+//! The taskbar monitor and native window hooks are Windows features
+//! and stay absent. On macOS the tray is a real `NSStatusItem` showing
+//! the CPU load, the show/hide hotkey is a real Carbon registration
+//! (see the `hotkey` submodule), and the desktop monitor and tray
+//! flyout windows the frontend opens are placed and shown through
+//! AppKit (`desk`/`flyout` below); on Linux the tray is a
+//! StatusNotifierItem (see `tray_sni` below), window show/hide go
+//! through X11 window messages to the id kept at attach time, and
+//! the hotkey registers through X11.
 //!
-//! ponytail: placement and hover queries return `None`/zeros. The upgrade
-//! path is a native macOS/Linux window layer behind this module.
+//! ponytail: secondary-window placement converts through the primary
+//! display only, the desktop monitor has no drag or menu, the tray has
+//! no hover/right-click trigger of its own (the status item's menu
+//! opens instead), and pointer-rest queries return `None`. The upgrade
+//! path is a fuller native macOS window layer behind this module.
 
 #[cfg(target_os = "macos")]
 use std::ffi::c_void;
@@ -54,6 +60,214 @@ fn runtime() -> &'static Runtime {
         desktop_monitor: AtomicBool::new(false),
         displays: Mutex::new(None),
     })
+}
+
+// --- macOS secondary-window coordinates -----------------------------------
+//
+// The frontend works in physical pixels with a top-left origin, as on
+// Windows (see `tray_anchor` and `shell::desk`). AppKit works in points
+// with a bottom-left origin. The helpers below convert between the two
+// for the primary display only.
+//
+// ponytail: only the primary display is converted through. A secondary
+// window placed on another display keeps the primary's origin, so it can
+// land offset there. Upgrade: convert through the screen the target
+// point lies on.
+
+#[cfg(target_os = "macos")]
+struct ScreenInfo {
+    frame: crate::platform::objc::Rect,
+    visible: crate::platform::objc::Rect,
+    scale: f64,
+}
+
+/// A rect-valued getter (`frame`, `visibleFrame`) of `obj`: the direct
+/// method where its struct-return ABI is the arm64 one, else the KVC
+/// `NSValue`'s point/size pair (the path every architecture agrees on;
+/// see `window_state_macos::frame_rect`, whose KVC-only fallback is the
+/// reason the direct call comes first).
+#[cfg(target_os = "macos")]
+fn kvc_rect(obj: *mut c_void, key: &str) -> Option<crate::platform::objc::Rect> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let rect = unsafe { crate::platform::objc::call_rect(obj, key) };
+        if rect.size.width > 0. && rect.size.height > 0. {
+            return Some(rect);
+        }
+    }
+    unsafe {
+        use crate::platform::objc::{call_id_obj, call_point, call_size, string_utf8};
+        let key = string_utf8(key);
+        if key.is_null() {
+            return None;
+        }
+        let value = call_id_obj(obj, "valueForKey:", key);
+        if value.is_null() {
+            return None;
+        }
+        let origin = call_point(value, "pointValue");
+        let size = call_size(value, "sizeValue");
+        (size.width > 0. && size.height > 0.).then_some(crate::platform::objc::Rect { origin, size })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn main_screen() -> Option<ScreenInfo> {
+    if !crate::platform::objc::is_main_thread() {
+        return None;
+    }
+    unsafe {
+        use crate::platform::objc::{call_double, call_id, class};
+        let screen = call_id(class("NSScreen"), "mainScreen");
+        if screen.is_null() {
+            return None;
+        }
+        let frame = kvc_rect(screen, "frame")?;
+        let visible = kvc_rect(screen, "visibleFrame")?;
+        let scale = call_double(screen, "backingScaleFactor");
+        Some(ScreenInfo {
+            frame,
+            visible,
+            scale: if scale > 0. { scale } else { 1. },
+        })
+    }
+}
+
+/// A rect in points (bottom-left origin) as physical pixels with a
+/// top-left origin, relative to the screen's frame.
+#[cfg(target_os = "macos")]
+fn phys_of_pts(screen: &ScreenInfo, rect: &crate::platform::objc::Rect) -> [i32; 4] {
+    let frame = &screen.frame;
+    let s = screen.scale;
+    let round = |value: f64| value.round() as i32;
+    [
+        round((rect.origin.x - frame.origin.x) * s),
+        round(((frame.origin.y + frame.size.height) - (rect.origin.y + rect.size.height)) * s),
+        round(((rect.origin.x + rect.size.width) - frame.origin.x) * s),
+        round(((frame.origin.y + frame.size.height) - rect.origin.y) * s),
+    ]
+}
+
+/// The primary display's frame and visible frame as physical pixels
+/// (top-left origin), and its scale. A 1920x1080 fallback off the main
+/// thread or without a screen, so layout math in tests stays sane.
+#[cfg(target_os = "macos")]
+fn primary_phys() -> ([i32; 4], [i32; 4], f64) {
+    match main_screen() {
+        Some(screen) => {
+            let frame = phys_of_pts(&screen, &screen.frame.clone());
+            let visible = phys_of_pts(&screen, &screen.visible.clone());
+            (frame, visible, screen.scale)
+        }
+        None => ([0, 0, 1920, 1080], [0, 0, 1920, 1080], 1.),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn window_scale(ptr: *mut c_void, screen: &ScreenInfo) -> f64 {
+    unsafe {
+        let scale = crate::platform::objc::call_double(ptr, "backingScaleFactor");
+        if scale > 0. { scale } else { screen.scale }
+    }
+}
+
+/// The window's frame as physical pixels (top-left origin).
+#[cfg(target_os = "macos")]
+fn window_phys_rect(handle: WindowHandle) -> Option<[i32; 4]> {
+    if handle.0 == 0 {
+        return None;
+    }
+    let screen = main_screen()?;
+    let frame = kvc_rect(handle.0 as *mut c_void, "frame")?;
+    Some(phys_of_pts(&screen, &frame))
+}
+
+/// The AppKit top-left point for a physical-pixel top-left corner.
+#[cfg(target_os = "macos")]
+fn cocoa_top_left(
+    screen: &ScreenInfo,
+    scale: f64,
+    x: i32,
+    y: i32,
+) -> crate::platform::objc::Point {
+    crate::platform::objc::Point {
+        x: screen.frame.origin.x + f64::from(x) / scale,
+        y: screen.frame.origin.y + screen.frame.size.height - f64::from(y) / scale,
+    }
+}
+
+/// Sets the window's content size and top-left corner, physical pixels
+/// (top-left origin) in, points out. No-op without a window, a screen,
+/// or on a thread that is not the main one.
+#[cfg(target_os = "macos")]
+fn set_window_frame(handle: WindowHandle, x: i32, y: i32, width: i32, height: i32) {
+    if handle.0 == 0 {
+        return;
+    }
+    let Some(screen) = main_screen() else {
+        return;
+    };
+    let ptr = handle.0 as *mut c_void;
+    let scale = window_scale(ptr, &screen);
+    unsafe {
+        use crate::platform::objc::{Size, call_void_point, call_void_size};
+        call_void_size(
+            ptr,
+            "setContentSize:",
+            Size {
+                width: f64::from(width.max(1)) / scale,
+                height: f64::from(height.max(1)) / scale,
+            },
+        );
+        call_void_point(ptr, "setFrameTopLeftPoint:", cocoa_top_left(&screen, scale, x, y));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn order_front(handle: WindowHandle) {
+    if handle.0 == 0 || !crate::platform::objc::is_main_thread() {
+        return;
+    }
+    unsafe {
+        // No argument and therefore no colon: `orderFrontRegardless`
+        // (with one the panel throws an unrecognized-selector error).
+        crate::platform::objc::call_void_obj(
+            handle.0 as *mut c_void,
+            "orderFrontRegardless",
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn order_out(handle: WindowHandle) {
+    if handle.0 == 0 || !crate::platform::objc::is_main_thread() {
+        return;
+    }
+    unsafe {
+        crate::platform::objc::call_void_obj(
+            handle.0 as *mut c_void,
+            "orderOut:",
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn window_visible(handle: WindowHandle) -> bool {
+    handle.0 != 0
+        && crate::platform::objc::is_main_thread()
+        && unsafe { crate::platform::objc::call_bool(handle.0 as *mut c_void, "isVisible") }
+}
+
+/// A rect of `width` x `height` at (x, y) moved the least to lie inside
+/// `work` (physical pixels, top-left origin).
+#[cfg(target_os = "macos")]
+fn inside_work(x: i32, y: i32, width: i32, height: i32, work: [i32; 4]) -> (i32, i32) {
+    (
+        x.min(work[2] - width).max(work[0]),
+        y.min(work[3] - height).max(work[1]),
+    )
 }
 
 pub fn app_title() -> String {
@@ -375,17 +589,28 @@ pub fn show_main(_app: &Host) {
     }
 }
 
-/// Shows the main window in front of the others.
+/// Shows the main window in front of the others, through the X11
+/// window id kept at attach time (`platform::x11::activate` maps,
+/// raises and activates it; the window manager de-iconifies it).
 ///
-/// ponytail: no clean GPUI visibility API is reachable from `Host` on
-/// Linux (the bound window is a placeholder handle; `Window` itself is
-/// only borrowed in `attach_window`). Upgrade: keep the GPUI window
-/// handle or the raw X11 window id from attach time and map/raise it.
-/// Documented gap for Linux v1: hide/show via tray or hotkey is
-/// unavailable, and closing the window quits.
-#[cfg(not(target_os = "macos"))]
+/// ponytail: X11 only. GPUI's own `activate_window` is unreachable
+/// here (no `App` on the tray/hotkey threads) and the platform has no
+/// visibility setter, so on Wayland there is nothing to call.
+/// Upgrade: keep a GPUI window handle for the Wayland show path.
+#[cfg(target_os = "linux")]
 pub fn show_main(_app: &Host) {
-    log_shell_once("window show unavailable on Linux (no tray or hotkey show in v1)");
+    let xid = crate::platform::x_window_id();
+    if xid == 0 {
+        log_shell_once("window show unavailable without an X11 window (Wayland)");
+        return;
+    }
+    crate::platform::x11::activate(xid);
+}
+
+/// Shows the main window in front of the others.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn show_main(_app: &Host) {
+    log_shell_once("window show unavailable on this platform");
 }
 
 /// The hotkey toggle: hides the window when it is shown, else shows it.
@@ -398,10 +623,30 @@ pub(crate) fn toggle_main(_app: &Host) {
     }
 }
 
-/// The hotkey toggle. No-op on Linux for the same reason as `show_main`.
-#[cfg(not(target_os = "macos"))]
+/// The hotkey toggle on Linux: minimize through the window manager
+/// when the window is mapped and focused, else show it. The platform
+/// has no hide setter, so minimize is the toggle-down (the window
+/// stays one taskbar click away, like a minimized window anywhere).
+#[cfg(target_os = "linux")]
 pub(crate) fn toggle_main(_app: &Host) {
-    log_shell_once("window toggle unavailable on Linux (no tray or hotkey show in v1)");
+    let xid = crate::platform::x_window_id();
+    if xid == 0 {
+        log_shell_once("window toggle unavailable without an X11 window (Wayland)");
+        return;
+    }
+    let (mapped, focused) = crate::platform::x11::focus_and_mapped(xid);
+    log::info!("window toggle: xid={xid} mapped={mapped} focused={focused}");
+    if mapped && focused {
+        crate::platform::x11::minimize(xid);
+    } else {
+        crate::platform::x11::activate(xid);
+    }
+}
+
+/// The hotkey toggle.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn toggle_main(_app: &Host) {
+    log_shell_once("window toggle unavailable on this platform");
 }
 
 /// Creates the status item. Called from `attach_window` on the main
@@ -417,10 +662,18 @@ pub fn build_tray(_app: &Host) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Creates the tray. No-op on Linux: there is no status item in v1
-/// (see the `show_main` ceiling note); the built flag is still noted
-/// so the call sequence matches the other platforms.
-#[cfg(not(target_os = "macos"))]
+/// Creates the tray on Linux: starts the StatusNotifierItem thread
+/// (see `tray_sni`). Test instances never call this, so their sampler
+/// readings create nothing.
+#[cfg(target_os = "linux")]
+pub fn build_tray(app: &Host) -> anyhow::Result<()> {
+    TRAY_BUILT.store(true, Ordering::Relaxed);
+    tray_sni::start(app.clone());
+    Ok(())
+}
+
+/// Creates the tray.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn build_tray(_app: &Host) -> anyhow::Result<()> {
     TRAY_BUILT.store(true, Ordering::Relaxed);
     Ok(())
@@ -433,14 +686,14 @@ pub fn build_tray(_app: &Host) -> anyhow::Result<()> {
 /// both readings, as the Windows tooltip does.
 pub fn set_tray_reading(cpu: f64, _memory: f64) {
     TRAY_CPU_BITS.store(cpu.to_bits(), Ordering::Relaxed);
-    // On Linux the reading is only stored: there is no tray title to
-    // update (the `build_tray` ceiling note above).
     #[cfg(target_os = "macos")]
     if crate::platform::objc::is_main_thread() {
         update_tray_title_on_main();
     } else {
         dispatch_main(0);
     }
+    #[cfg(target_os = "linux")]
+    tray_sni::update(cpu);
 }
 
 #[cfg(target_os = "macos")]
@@ -551,8 +804,16 @@ pub fn shutdown(_app: &Host) {
     }
 }
 
-/// Removes the status item. There is none on Linux (see `build_tray`).
-#[cfg(not(target_os = "macos"))]
+/// Removes the status item on Linux by ending the tray thread; its
+/// connection then drops and the watcher removes the item.
+#[cfg(target_os = "linux")]
+pub fn shutdown(_app: &Host) {
+    TRAY_BUILT.store(false, Ordering::Relaxed);
+    tray_sni::shutdown();
+}
+
+/// Removes the status item.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn shutdown(_app: &Host) {
     TRAY_BUILT.store(false, Ordering::Relaxed);
 }
@@ -638,37 +899,168 @@ pub fn rest_on_test_taskbar(_target: TaskbarTarget) -> Option<(TaskbarTarget, An
 }
 
 pub fn desk_hovered() -> Option<(String, Anchor)> {
-    None
+    desk::hovered().map(|placed| {
+        let (_, work, monitor, scale) = anchor_screen();
+        (
+            placed.reading.clone(),
+            Anchor {
+                icon: placed.part,
+                work,
+                monitor,
+                scale,
+                overflow: None,
+                aside: Some(placed.window),
+            },
+        )
+    })
 }
 
-pub fn desk_spot(_reading: &str) -> Option<Anchor> {
-    None
+pub fn desk_spot(reading: &str) -> Option<Anchor> {
+    desk::spot(reading).map(|placed| {
+        let (_, work, monitor, scale) = anchor_screen();
+        Anchor {
+            icon: placed.part,
+            work,
+            monitor,
+            scale,
+            overflow: None,
+            aside: Some(placed.window),
+        }
+    })
 }
 
 pub fn desk_monitor_rect() -> Option<[i32; 4]> {
-    None
+    desk::shown_rect()
+}
+
+/// The primary display's work area, whole frame and scale as physical
+/// pixels (top-left origin), for an anchor beside the desktop monitor.
+#[cfg(target_os = "macos")]
+fn anchor_screen() -> ([i32; 4], [i32; 4], [i32; 4], f32) {
+    let (frame, visible, scale) = primary_phys();
+    (frame, visible, frame, scale as f32)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn anchor_screen() -> ([i32; 4], [i32; 4], [i32; 4], f32) {
+    ([0, 0, 1920, 1080], [0, 0, 1920, 1080], [0, 0, 1920, 1080], 1.)
 }
 
 pub fn notify_update(_title: &str, _text: &str) {}
 
 pub fn set_tray_update(_app: &Host, _version: Option<&str>) {}
 
-pub fn tray_hover(_app: &Host, _rest: bool) {}
+/// When the right button last went down, for the flyout panel's
+/// open/close reckoning (`tray::open_at_press`), as on Windows.
+static RIGHT_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
+/// Bumped on every hover change, so a delayed card-open that a leave
+/// superseded does not fire.
+static CARD_GENERATION: AtomicU64 = AtomicU64::new(0);
 
-pub fn mark_right_press() {}
-
-pub fn right_press() -> Option<Instant> {
-    None
+pub fn tray_hover(app: &Host, rest: bool) {
+    // ponytail: the hover card waits on a spawned timer thread instead
+    // of a native timer on the main window. Ceiling: the wait is the
+    // tray delay (a test instance's, else 400 ms as on Windows) and a
+    // leave inside it cancels by generation. Upgrade: a main-queue
+    // timer behind the status item's tracking area, which would also
+    // give real hover events (none exist yet; see `sample_anchor`).
+    let generation = CARD_GENERATION.fetch_add(1, Ordering::Relaxed) + 1;
+    if !rest {
+        app.emit(HostEvent::TrayCard {
+            open: false,
+            anchor: None,
+        });
+        return;
+    }
+    let delay = test_tray_delay().unwrap_or(Duration::from_millis(400));
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        if CARD_GENERATION.load(Ordering::Relaxed) == generation {
+            app.emit(HostEvent::TrayCard {
+                open: true,
+                anchor: Some(sample_anchor()),
+            });
+        }
+    });
 }
 
+pub fn mark_right_press() {
+    *RIGHT_PRESS.lock().unwrap() = Some(Instant::now());
+}
+
+pub fn right_press() -> Option<Instant> {
+    *RIGHT_PRESS.lock().unwrap()
+}
+
+/// The status item's frame in physical pixels (top-left origin), when
+/// it exists and its button's window can be read.
+#[cfg(target_os = "macos")]
+fn status_item_phys_rect() -> Option<[i32; 4]> {
+    if !crate::platform::objc::is_main_thread() {
+        return None;
+    }
+    let item = STATUS_ITEM.lock().unwrap();
+    if *item == 0 {
+        return None;
+    }
+    unsafe {
+        use crate::platform::objc::call_id;
+        let button = call_id(*item as *mut c_void, "button");
+        if button.is_null() {
+            return None;
+        }
+        let window = call_id(button, "window");
+        if window.is_null() {
+            return None;
+        }
+        let screen = main_screen()?;
+        let win_frame = kvc_rect(window, "frame")?;
+        let btn_frame = kvc_rect(button, "frame")?;
+        let rect = crate::platform::objc::Rect {
+            origin: crate::platform::objc::Point {
+                x: win_frame.origin.x + btn_frame.origin.x,
+                y: win_frame.origin.y + btn_frame.origin.y,
+            },
+            size: btn_frame.size,
+        };
+        Some(phys_of_pts(&screen, &rect))
+    }
+}
+
+/// Where a tray flyout opens: beside the status item in the menu bar
+/// at the top of the primary display, as a sample near its right end
+/// where the item cannot be read (test instances have none).
 pub fn sample_anchor() -> Anchor {
-    Anchor {
-        icon: [0; 4],
-        work: [0; 4],
-        monitor: [0; 4],
-        scale: 1.,
-        overflow: None,
-        aside: None,
+    #[cfg(target_os = "macos")]
+    {
+        let (frame, visible, scale) = primary_phys();
+        let s = scale as i32;
+        let icon = status_item_phys_rect().unwrap_or([
+            frame[2] - 160 * s,
+            frame[1] + 4 * s,
+            frame[2] - 136 * s,
+            frame[1] + 28 * s,
+        ]);
+        Anchor {
+            icon,
+            work: visible,
+            monitor: frame,
+            scale: scale as f32,
+            overflow: None,
+            aside: None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Anchor {
+            icon: [1920 - 160, 4, 1920 - 136, 28],
+            work: [0, 28, 1920, 1080],
+            monitor: [0, 0, 1920, 1080],
+            scale: 1.,
+            overflow: None,
+            aside: None,
+        }
     }
 }
 
@@ -731,29 +1123,151 @@ impl Display {
 
 pub mod flyout {
     use super::WindowHandle;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
-    pub(crate) fn install(_window: &gpui_kit::gpui::Window) -> WindowHandle {
-        WindowHandle(0)
+    /// A click in the flyout should not activate it (the hover card, and
+    /// a panel opened from a passive opener). Stored only: AppKit still
+    /// activates on a click that GPUI acts on.
+    static PASSIVE: AtomicBool = AtomicBool::new(false);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+
+    fn log_once() {
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log::info!("tray flyout window installed on macOS");
+        }
     }
 
-    pub(crate) fn set_passive(_passive: bool) {}
-    pub(crate) fn set_alpha(_window: WindowHandle, _alpha: Option<u8>) {}
-    pub(crate) fn place(_window: WindowHandle, _x: i32, _y: i32, _width: i32, _height: i32) {}
-    pub(crate) fn move_to(_window: WindowHandle, _x: i32, _y: i32) {}
-    pub(crate) fn activate(_window: WindowHandle) {}
+    pub(crate) fn install(window: &gpui_kit::gpui::Window) -> WindowHandle {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            let ptr = crate::platform::ns_window_of(window);
+            if ptr != 0 && crate::platform::objc::is_main_thread() {
+                // `NSFloatingWindowLevel`: over ordinary windows.
+                unsafe {
+                    crate::platform::objc::call_void_int(ptr as *mut c_void, "setLevel:", 3);
+                }
+                log_once();
+            }
+            WindowHandle(ptr as isize)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            WindowHandle(0)
+        }
+    }
+
+    pub(crate) fn set_passive(passive: bool) {
+        PASSIVE.store(passive, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_alpha(window: WindowHandle, alpha: Option<u8>) {
+        #[cfg(target_os = "macos")]
+        if window.0 != 0 && crate::platform::objc::is_main_thread() {
+            let value = f64::from(alpha.unwrap_or(255)) / 255.;
+            unsafe {
+                crate::platform::objc::call_void_double(
+                    window.0 as *mut std::ffi::c_void,
+                    "setAlphaValue:",
+                    value,
+                );
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, alpha);
+    }
+
+    pub(crate) fn place(window: WindowHandle, x: i32, y: i32, width: i32, height: i32) {
+        #[cfg(target_os = "macos")]
+        {
+            super::set_window_frame(window, x, y, width, height);
+            if window.0 != 0 && crate::platform::objc::is_main_thread() {
+                unsafe {
+                    crate::platform::objc::call_void_int(
+                        window.0 as *mut std::ffi::c_void,
+                        "setLevel:",
+                        3,
+                    );
+                }
+            }
+            super::order_front(window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, x, y, width, height);
+    }
+
+    pub(crate) fn move_to(window: WindowHandle, x: i32, y: i32) {
+        #[cfg(target_os = "macos")]
+        if let Some(rect) = super::window_phys_rect(window) {
+            super::set_window_frame(window, x, y, rect[2] - rect[0], rect[3] - rect[1]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, x, y);
+    }
+
+    pub(crate) fn activate(window: WindowHandle) {
+        #[cfg(target_os = "macos")]
+        {
+            super::order_front(window);
+            if !PASSIVE.load(Ordering::Relaxed)
+                && window.0 != 0
+                && crate::platform::objc::is_main_thread()
+            {
+                unsafe {
+                    crate::platform::objc::call_void_obj(
+                        window.0 as *mut std::ffi::c_void,
+                        "makeKeyAndOrderFront:",
+                        std::ptr::null_mut(),
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
+    }
+
+    /// Registers dismissal on foreground change. No-op here: no native
+    /// foreground hook on macOS.
+    ///
+    /// ponytail: a panel stays up until the frontend closes it (a click
+    /// elsewhere, its own buttons). Upgrade: observe workspace/app
+    /// activation and dismiss like the Windows hook.
     pub(crate) fn dismiss_on_foreground(_pair: Option<(WindowHandle, isize)>) {}
-    pub(crate) fn hide(_window: WindowHandle) {}
-    pub(crate) fn visible(_window: WindowHandle) -> bool {
-        false
+
+    pub(crate) fn hide(window: WindowHandle) {
+        #[cfg(target_os = "macos")]
+        super::order_out(window);
+        #[cfg(not(target_os = "macos"))]
+        let _ = window;
     }
-    pub(crate) fn rect(_window: WindowHandle) -> [i32; 4] {
-        [0, 0, 0, 0]
+
+    pub(crate) fn visible(window: WindowHandle) -> bool {
+        #[cfg(target_os = "macos")]
+        return super::window_visible(window);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            false
+        }
+    }
+
+    pub(crate) fn rect(window: WindowHandle) -> [i32; 4] {
+        #[cfg(target_os = "macos")]
+        return super::window_phys_rect(window).unwrap_or([0, 0, 0, 0]);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            [0, 0, 0, 0]
+        }
     }
 }
 
 pub mod desk {
     use super::WindowHandle;
     use crate::settings::DesktopMonitor;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[derive(Clone, Debug, PartialEq)]
     pub(crate) struct Spot {
@@ -768,59 +1282,233 @@ pub mod desk {
         pub window: [i32; 4],
     }
 
-    pub(crate) fn install(_window: &gpui_kit::gpui::Window) -> WindowHandle {
-        WindowHandle(0)
+    /// Where the interface drew the groups, as last reported.
+    static SPOTS: Mutex<Vec<Spot>> = Mutex::new(Vec::new());
+    /// The monitor's `NSWindow` pointer while it exists (0 for none).
+    static WINDOW: AtomicUsize = AtomicUsize::new(0);
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+
+    fn log_once() {
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            log::info!("desktop monitor window installed on macOS");
+        }
     }
 
-    pub fn origin(position: Option<[i32; 2]>, _width: i32, _height: i32, margin: i32) -> (i32, i32) {
-        position.map_or((margin, margin), |at| (at[0], at[1]))
+    /// The monitor window is made by the frontend (`open_window` in
+    /// `monitors.rs`); this records its `NSWindow` so the rest of the
+    /// module can place and show it, as `hwnd_of` does on Windows.
+    pub(crate) fn install(window: &gpui_kit::gpui::Window) -> WindowHandle {
+        #[cfg(target_os = "macos")]
+        {
+            let ptr = crate::platform::ns_window_of(window);
+            WINDOW.store(ptr, Ordering::Relaxed);
+            if ptr != 0 {
+                log_once();
+            }
+            WindowHandle(ptr as isize)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            WindowHandle(0)
+        }
     }
 
+    /// Where the monitor opens, physical pixels: where it was left, if
+    /// that still meets the primary display, or else inside the visible
+    /// frame's bottom-right corner (the menu bar owns the top on macOS,
+    /// where Windows opens it at the top right).
+    pub fn origin(position: Option<[i32; 2]>, width: i32, height: i32, margin: i32) -> (i32, i32) {
+        #[cfg(target_os = "macos")]
+        {
+            let (frame, visible, _) = super::primary_phys();
+            if let Some([x, y]) = position
+                && x < frame[2]
+                && x + width.max(1) > frame[0]
+                && y < frame[3]
+                && y + height.max(1) > frame[1]
+            {
+                return (x, y);
+            }
+            return (
+                (visible[2] - width - margin).max(visible[0]),
+                (visible[3] - height - margin).max(visible[1]),
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (width, height);
+            position.map_or((margin, margin), |at| (at[0], at[1]))
+        }
+    }
+
+    /// The width of the primary display's visible frame, physical
+    /// pixels. (Only the primary display is converted through; see
+    /// `primary_phys`.)
     pub fn work_width(_at: Option<(i32, i32)>) -> i32 {
+        #[cfg(target_os = "macos")]
+        {
+            let (_, visible, _) = super::primary_phys();
+            visible[2] - visible[0]
+        }
+        #[cfg(not(target_os = "macos"))]
         1920
     }
 
-    pub fn resized(x: i32, y: i32, _old_width: i32, _width: i32, _height: i32) -> (i32, i32) {
-        (x, y)
+    /// Where a window at (x, y) goes as it turns `width` x `height`
+    /// wide: its nearer edge kept, inside the visible frame.
+    pub fn resized(x: i32, y: i32, old_width: i32, width: i32, height: i32) -> (i32, i32) {
+        #[cfg(target_os = "macos")]
+        {
+            let (_, visible, _) = super::primary_phys();
+            let kept = if x + old_width / 2 > visible[0] + (visible[2] - visible[0]) / 2 {
+                x + old_width - width
+            } else {
+                x
+            };
+            super::inside_work(kept, y, width, height, visible)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (old_width, width, height);
+            (x, y)
+        }
     }
 
-    pub(crate) fn on_screen(_window: WindowHandle) -> bool {
-        false
+    pub(crate) fn on_screen(window: WindowHandle) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            let Some(rect) = super::window_phys_rect(window) else {
+                return false;
+            };
+            let (_, visible, _) = super::primary_phys();
+            rect[0] >= visible[0]
+                && rect[1] >= visible[1]
+                && rect[2] <= visible[2]
+                && rect[3] <= visible[3]
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            false
+        }
     }
 
+    /// Gives the window its client size at (x, y), the monitor's
+    /// settings (level, click-through, opacity), and shows it without
+    /// activating the app. A test instance's monitor stays at the
+    /// normal level, as underneath on Windows.
+    ///
+    /// ponytail: the window cannot be dragged and has no right-click
+    /// menu on macOS (Windows handles both in its window procedure);
+    /// `locked` is therefore only stored. Upgrade: mouse tracking on
+    /// the `NSWindow` plus an `NSMenu` beside it.
     pub(crate) fn show(
-        _window: WindowHandle,
-        _monitor: &DesktopMonitor,
-        _x: i32,
-        _y: i32,
-        _width: i32,
-        _height: i32,
+        window: WindowHandle,
+        monitor: &DesktopMonitor,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
     ) {
+        #[cfg(target_os = "macos")]
+        {
+            use std::ffi::c_void;
+            if window.0 == 0 || !crate::platform::objc::is_main_thread() {
+                return;
+            }
+            super::set_window_frame(window, x, y, width, height);
+            let ptr = window.0 as *mut c_void;
+            let test = std::env::args().any(|arg| arg == "--test");
+            let level = if !test && monitor.topmost { 3 } else { 0 };
+            unsafe {
+                use crate::platform::objc::{call_void_bool, call_void_double, call_void_int};
+                call_void_int(ptr, "setLevel:", level);
+                call_void_bool(ptr, "setIgnoresMouseEvents:", monitor.click_through);
+                call_void_double(
+                    ptr,
+                    "setAlphaValue:",
+                    f64::from(monitor.opacity.clamp(10, 100)) / 100.,
+                );
+            }
+            super::order_front(window);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (window, monitor, x, y, width, height);
     }
 
-    pub(crate) fn position(_window: WindowHandle) -> (i32, i32) {
-        (0, 0)
+    pub(crate) fn position(window: WindowHandle) -> (i32, i32) {
+        #[cfg(target_os = "macos")]
+        return super::window_phys_rect(window).map_or((0, 0), |rect| (rect[0], rect[1]));
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            (0, 0)
+        }
     }
 
-    pub(crate) fn visible(_window: WindowHandle) -> bool {
-        false
+    pub(crate) fn visible(window: WindowHandle) -> bool {
+        #[cfg(target_os = "macos")]
+        return super::window_visible(window);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = window;
+            false
+        }
     }
 
-    pub(crate) fn set_spots(_spots: Vec<Spot>) {}
+    pub(crate) fn set_spots(spots: Vec<Spot>) {
+        let mut kept = SPOTS.lock().unwrap();
+        if *kept != spots {
+            *kept = spots;
+        }
+    }
 
     pub(crate) fn spot_count() -> usize {
-        0
+        SPOTS.lock().unwrap().len()
     }
 
+    /// No native pointer tracking on macOS yet: the pointer resting on
+    /// a group does not open its card here. Tests use `spot` instead.
     pub(crate) fn hovered() -> Option<Placed> {
         None
     }
 
-    pub(crate) fn spot(_reading: &str) -> Option<Placed> {
-        None
+    pub(crate) fn spot(reading: &str) -> Option<Placed> {
+        let found = SPOTS
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|spot| spot.reading == reading)
+            .cloned()?;
+        #[cfg(target_os = "macos")]
+        {
+            let rect = super::window_phys_rect(WindowHandle(
+                WINDOW.load(Ordering::Relaxed) as isize,
+            ))?;
+            let [left, top, right, bottom] = found.rect;
+            Some(Placed {
+                reading: found.reading,
+                part: [rect[0] + left, rect[1] + top, rect[0] + right, rect[1] + bottom],
+                window: rect,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = found;
+            None
+        }
     }
 
     pub(crate) fn shown_rect() -> Option<[i32; 4]> {
+        #[cfg(target_os = "macos")]
+        {
+            let handle = WindowHandle(WINDOW.load(Ordering::Relaxed) as isize);
+            super::window_visible(handle)
+                .then(|| super::window_phys_rect(handle))
+                .flatten()
+        }
+        #[cfg(not(target_os = "macos"))]
         None
     }
 }
@@ -1047,4 +1735,290 @@ pub mod hotkey {
         }
     }
 
+}
+
+/// The Linux tray: a minimal StatusNotifierItem on the session bus
+/// (own thread, `zbus` — already in the lockfile through GPUI's
+/// `accesskit_unix`, pinned exact in `Cargo.toml`). The item carries
+/// the CPU percent as its title (as the macOS status item does), a
+/// generated pixmap icon and a tooltip; a click (`Activate`) shows
+/// the window. There is no D-Bus menu in v1, so the secondary click
+/// (`SecondaryActivate`, right/middle in the shell) quits instead —
+/// the only tray quit affordance without a menu.
+///
+/// ponytail: no `com.canonical.dbusmenu` menu (Show/Quit items) and
+/// no icon themes (`tray_icon` looks are not rendered). Upgrade: add
+/// the menu object next to the item and map its entries to
+/// `show_main` / `exit_now`, as the macOS status menu does.
+#[cfg(target_os = "linux")]
+mod tray_sni {
+    use std::collections::HashMap;
+    use std::sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    };
+    use std::time::Duration;
+
+    use crate::native_runtime::Host;
+
+    const PATH: &str = "/org/kde/StatusNotifierItem";
+    const WATCHER_PATH: &str = "/org/kde/StatusNotifierWatcher";
+    const WATCHER_INTERFACE: &str = "org.kde.StatusNotifierWatcher";
+    const ITEM_INTERFACE: &str = "org.kde.StatusNotifierItem";
+
+    /// `(width, height, data)`: ARGB32 premultiplied rows follow the
+    /// width implied stride (the spec's `a(iiay)` pixmap, as KDE's
+    /// host parses it — a five-field tuple is rejected silently).
+    type Pixmap = (i32, i32, Vec<u8>);
+
+    static STARTED: AtomicBool = AtomicBool::new(false);
+    static STOP: AtomicBool = AtomicBool::new(false);
+    static CONN: Mutex<Option<zbus::Connection>> = Mutex::new(None);
+    static TITLE: Mutex<String> = Mutex::new(String::new());
+    static EMIT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+    fn cpu_text(cpu: f64) -> String {
+        let percent = if cpu.is_finite() {
+            cpu.round().clamp(0., 100.)
+        } else {
+            0.
+        };
+        format!("{}%", percent as i32)
+    }
+
+    fn title_text() -> String {
+        let title = TITLE.lock().unwrap();
+        if title.is_empty() {
+            "0%".into()
+        } else {
+            title.clone()
+        }
+    }
+
+    /// The tooltip per spec, `(sa(iiay)ss)`: icon name, pixmaps,
+    /// title, body. (An array first field fails KDE's parser and the
+    /// host drops the item silently — verified on KDE/KWin.)
+    fn tool_tip(text: String) -> (String, Vec<Pixmap>, String, String) {
+        (String::new(), vec![pixmap()], super::app_title(), text)
+    }
+
+    /// A 48x48 ARGB32 premultiplied pixmap: a blue rounded square with
+    /// three white bars, drawn once.
+    fn pixmap() -> Pixmap {
+        static PIXMAP: OnceLock<Pixmap> = OnceLock::new();
+        PIXMAP
+            .get_or_init(|| {
+                const SIDE: i32 = 48;
+                const MARGIN: i32 = 4;
+                const RADIUS: i32 = 10;
+                let mut data = vec![0u8; (SIDE * SIDE * 4) as usize];
+                for y in 0..SIDE {
+                    for x in 0..SIDE {
+                        let cx = x.clamp(MARGIN + RADIUS, SIDE - 1 - MARGIN - RADIUS);
+                        let cy = y.clamp(MARGIN + RADIUS, SIDE - 1 - MARGIN - RADIUS);
+                        let corner = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+                        if x < MARGIN
+                            || x >= SIDE - MARGIN
+                            || y < MARGIN
+                            || y >= SIDE - MARGIN
+                            || corner > RADIUS * RADIUS
+                        {
+                            continue;
+                        }
+                        let mut rgb = (41u8, 111u8, 191u8);
+                        for (index, height) in [12, 19, 26].iter().enumerate() {
+                            let bar_x = 14 + index as i32 * 7;
+                            if x >= bar_x && x < bar_x + 5 && y >= 37 - height && y < 37 {
+                                rgb = (255, 255, 255);
+                            }
+                        }
+                        let at = ((y * SIDE + x) * 4) as usize;
+                        data[at] = 255;
+                        data[at + 1] = rgb.0;
+                        data[at + 2] = rgb.1;
+                        data[at + 3] = rgb.2;
+                    }
+                }
+                (SIDE, SIDE, data)
+            })
+            .clone()
+    }
+
+    struct TrayItem {
+        host: Host,
+    }
+
+    #[zbus::interface(name = "org.kde.StatusNotifierItem")]
+    impl TrayItem {
+        #[zbus(property)]
+        fn category(&self) -> String {
+            "ApplicationStatus".into()
+        }
+
+        #[zbus(property)]
+        fn id(&self) -> String {
+            argus_app::config::identifier().to_owned()
+        }
+
+        #[zbus(property)]
+        fn title(&self) -> String {
+            title_text()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "Active".into()
+        }
+
+        // No IconName property: KDE's host takes the pixmap path only
+        // when the name is absent (an empty name is looked up in the
+        // theme, fails, and no icon shows — verified against a Gtk
+        // reference item, which has no IconName either).
+
+        #[zbus(property)]
+        fn window_id(&self) -> i32 {
+            crate::platform::x_window_id() as i32
+        }
+
+        #[zbus(property)]
+        fn item_is_menu(&self) -> bool {
+            false
+        }
+
+        #[zbus(property)]
+        fn icon_pixmap(&self) -> Vec<Pixmap> {
+            vec![pixmap()]
+        }
+
+        #[zbus(property)]
+        fn tool_tip(&self) -> (String, Vec<Pixmap>, String, String) {
+            tool_tip(title_text())
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            crate::shell::show_main(&self.host);
+        }
+
+        fn secondary_activate(&mut self, _x: i32, _y: i32) {
+            log::info!("tray: secondary activate quits");
+            let host = self.host.clone();
+            std::thread::spawn(move || crate::exit_now(&host));
+        }
+
+        fn context_menu(&mut self, _x: i32, _y: i32) {
+            crate::shell::show_main(&self.host);
+        }
+    }
+
+    pub(super) fn start(host: Host) {
+        if STARTED.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        STOP.store(false, Ordering::Relaxed);
+        let spawned = std::thread::Builder::new()
+            .name("argus-tray".into())
+            .spawn(move || {
+                smol::block_on(async move {
+                    let connection = match zbus::connection::Builder::session() {
+                        Ok(builder) => match builder.serve_at(PATH, TrayItem { host }) {
+                            Ok(builder) => match builder.build().await {
+                                Ok(connection) => connection,
+                                Err(error) => {
+                                    log::warn!("tray: bus connection failed: {error}");
+                                    return;
+                                }
+                            },
+                            Err(error) => {
+                                log::warn!("tray: serve failed: {error}");
+                                return;
+                            }
+                        },
+                        Err(error) => {
+                            log::warn!("tray: session bus unavailable: {error}");
+                            return;
+                        }
+                    };
+                    *CONN.lock().unwrap() = Some(connection.clone());
+                    // The canonical watcher path first; kded6 builds
+                    // also serve the watcher at `/StatusNotifierWatcher`
+                    // (verified on KDE/KF6: the canonical path answers
+                    // UnknownObject there while the short one works).
+                    let mut registered = false;
+                    for watcher_path in [WATCHER_PATH, "/StatusNotifierWatcher"] {
+                        match connection
+                            .call_method(
+                                Some(WATCHER_INTERFACE),
+                                watcher_path,
+                                Some(WATCHER_INTERFACE),
+                                "RegisterStatusNotifierItem",
+                                &PATH,
+                            )
+                            .await
+                        {
+                            Ok(_) => {
+                                log::info!(
+                                    "tray: StatusNotifierItem registered at {watcher_path}"
+                                );
+                                registered = true;
+                                break;
+                            }
+                            Err(error) => {
+                                log::warn!(
+                                    "tray: registration at {watcher_path} failed: {error}"
+                                );
+                            }
+                        }
+                    }
+                    if !registered {
+                        log::warn!("tray: StatusNotifierWatcher registration failed");
+                    }
+                    while !STOP.load(Ordering::Relaxed) {
+                        smol::Timer::after(Duration::from_millis(250)).await;
+                    }
+                    *CONN.lock().unwrap() = None;
+                });
+            });
+        if spawned.is_err() {
+            STARTED.store(false, Ordering::Relaxed);
+            log::warn!("tray: thread spawn failed");
+        }
+    }
+
+    /// A new sample: updates the title (the percent as text, as on
+    /// macOS) and the tooltip body, emitting `PropertiesChanged` when
+    /// the percent actually changed.
+    pub(super) fn update(cpu: f64) {
+        let text = cpu_text(cpu);
+        {
+            let mut title = TITLE.lock().unwrap();
+            if *title == text {
+                return;
+            }
+            *title = text.clone();
+        }
+        let Some(connection) = CONN.lock().unwrap().clone() else {
+            return;
+        };
+        let mut changed: HashMap<&str, zbus::zvariant::Value> = HashMap::new();
+        changed.insert("Title", zbus::zvariant::Value::from(text.clone()));
+        changed.insert(
+            "ToolTip",
+            zbus::zvariant::Value::from(tool_tip(text)),
+        );
+        let body = (ITEM_INTERFACE, changed, Vec::<String>::new());
+        if let Err(error) = smol::block_on(connection.emit_signal(
+            None::<&str>,
+            PATH,
+            "org.freedesktop.DBus.Properties",
+            "PropertiesChanged",
+            &body,
+        )) && !EMIT_LOGGED.swap(true, Ordering::Relaxed)
+        {
+            log::warn!("tray: title update failed: {error}");
+        }
+    }
+
+    pub(super) fn shutdown() {
+        STOP.store(true, Ordering::Relaxed);
+    }
 }

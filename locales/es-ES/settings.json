@@ -671,7 +671,9 @@
     "currentStandard": "Proceso actual: permisos estándar",
     "restart": "Argus se reinicia después de cambiar, manteniendo la configuración y el historial.",
     "afterOnboarding": "Tras autorizar, puede continuar con la guía. Al finalizarla, Argus se reinicia para aplicar los permisos seleccionados.",
-    "standardAccount": "Esta cuenta no es de administrador, por lo que no puede activar el inicio automático como administrador. El servicio privilegiado puede realizar las operaciones administrativas compatibles."
+    "standardAccount": "Esta cuenta no es de administrador, por lo que no puede activar el inicio automático como administrador. El servicio privilegiado puede realizar las operaciones administrativas compatibles.",
+    "approval": "El asistente privilegiado está esperando aprobación. Permite Argus en los ajustes del sistema, en General > Elementos de inicio de sesión y extensiones, y vuelve a activar el interruptor.",
+    "openApprovalSettings": "Abrir ajustes de elementos de inicio"
   },
   "appearance": {
     "scaleTitle": "Escala de la interfaz",

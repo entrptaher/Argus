@@ -281,9 +281,9 @@ impl Default for HardwareTracker {
 /// macOS counterpart of the Windows tracker above: same `Hardware` model,
 /// filled only with what user-space APIs and built-in tools report.
 /// CPU package temperature, fans, and CPU/GPU power come from SMC and
-/// IOReport (`sensors::Sensors`); clocks, disk/NIC throughput, and GPU
-/// utilization stay at their unknown defaults in v1 (see each collector
-/// module).
+/// IOReport (`sensors::Sensors`, including CLPC package power and DVFS
+/// residency clocks); disk/NIC throughput comes from IOKit statistics
+/// and sysctl counters.
 #[cfg(target_os = "macos")]
 #[doc(hidden)]
 pub struct HardwareTracker {
@@ -312,7 +312,7 @@ impl HardwareTracker {
 
     pub fn sample(&mut self) -> Hardware {
         let (cpu_sensors, power) = self.sensors.sample();
-        Hardware {
+        let mut hardware = Hardware {
             cpu: self.cpu.clone(),
             power,
             cpu_sensors,
@@ -322,7 +322,9 @@ impl HardwareTracker {
             gpus: self.gpus.sample(),
             batteries: self.batteries.sample(),
             ..Default::default()
-        }
+        };
+        hardware.supplement_cpu_clocks();
+        hardware
     }
 }
 

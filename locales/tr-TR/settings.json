@@ -665,7 +665,9 @@
     "currentStandard": "Geçerli işlem: standart izinler",
     "restart": "Argus geçişten sonra ayarları ve geçmişi koruyarak yeniden başlar.",
     "afterOnboarding": "Yetkilendirdikten sonra kuruluma devam edin. Kurulum bittiğinde Argus seçilen izinlerle yeniden başlar.",
-    "standardAccount": "Bu hesabın yönetici kimliği olmadığından otomatik yönetici başlatması kullanılamıyor. Ayrıcalıklı hizmet desteklenen yönetim eylemlerini gerçekleştirebilir."
+    "standardAccount": "Bu hesabın yönetici kimliği olmadığından otomatik yönetici başlatması kullanılamıyor. Ayrıcalıklı hizmet desteklenen yönetim eylemlerini gerçekleştirebilir.",
+    "approval": "Ayrıcalıklı yardımcı onay bekliyor. Sistem Ayarları'nda Genel > Giriş Öğeleri ve Uzantılar altında Argus'a izin verin, ardından anahtarı yeniden açın.",
+    "openApprovalSettings": "Giriş öğeleri ayarlarını aç"
   },
   "appearance": {
     "scaleTitle": "Arayüz ölçeği",

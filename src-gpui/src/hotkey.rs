@@ -978,7 +978,7 @@ pub(crate) use carbon::{note_host as note_hotkey_host, register as register_carb
 /// are grabbed as variants and masked out of the reported state. Key
 /// repeats while held are suppressed by the down flag; the 350 ms
 /// debounce in `accept_press` is a backstop. The callback toggles
-/// through `shell::toggle_main` (a no-op on Linux v1, see
+/// through `shell::toggle_main` (real on X11 via EWMH, see
 /// `shell_macos`) when a host was noted.
 /// Upgrade: a Wayland portal (`org.freedesktop.portal.GlobalShortcuts`)
 /// or `libxkbcommon` keymap handling for layout-specific keysyms.
